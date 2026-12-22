@@ -92,6 +92,8 @@ pub struct DaemonConfig {
     #[serde(default)]
     pub relay_url: String,
     #[serde(default)]
+    pub telegram_notify: bool,
+    #[serde(default)]
     pub approval_policy: ApprovalPolicy,
     #[serde(default)]
     pub allowed_roots: Vec<PathBuf>,
@@ -118,6 +120,7 @@ impl DaemonConfig {
             custom_anthropic_base_url: String::new(),
             default_model: "claude-sonnet-5.5".to_string(),
             relay_url: ProviderPreset::Apirf.default_relay_url().to_string(),
+            telegram_notify: false,
             approval_policy: ApprovalPolicy::Safe,
             allowed_roots: Vec::new(),
             paired_devices: Vec::new(),

@@ -8,6 +8,7 @@ mod relay_client;
 mod scheduler;
 mod service;
 mod session;
+mod telegram_bridge;
 mod worktree;
 
 use std::net::SocketAddr;
@@ -72,6 +73,12 @@ enum Commands {
         relay: Option<String>,
         #[arg(long)]
         no_relay: bool,
+        /// Opt-in summary notifications, inline approvals, and /code voice tasks via @tokionaibot (session-scoped)
+        #[arg(long)]
+        telegram_notify: bool,
+        /// Explicitly disable Telegram bridge even if enabled in config.toml
+        #[arg(long)]
+        no_telegram_notify: bool,
         #[arg(long)]
         policy: Option<String>,
     },
@@ -194,12 +201,16 @@ async fn run(cmd: Commands, cfg_path: PathBuf) -> Result<(), String> {
             workspace,
             relay,
             no_relay,
+            telegram_notify,
+            no_telegram_notify,
             policy,
         } => {
             let mut cfg = DaemonConfig::load_or_create(&cfg_path).map_err(|e| e.to_string())?;
-            let ws_display = if let Some(ws) = workspace {
-                let canon_ws = std::fs::canonicalize(&ws).unwrap_or(ws);
-                if !cfg.allowed_roots.iter().any(|r| r == &canon_ws) {
+            let explicit_ws = workspace
+                .as_ref()
+                .map(|ws| std::fs::canonicalize(ws).unwrap_or_else(|_| ws.clone()));
+            let ws_display = if let Some(ref canon_ws) = explicit_ws {
+                if !cfg.allowed_roots.iter().any(|r| r == canon_ws) {
                     cfg.allowed_roots.push(canon_ws.clone());
                 }
                 canon_ws.display().to_string()
@@ -224,6 +235,8 @@ async fn run(cmd: Commands, cfg_path: PathBuf) -> Result<(), String> {
                     _ => ApprovalPolicy::Safe,
                 };
             }
+            let enable_tg =
+                telegram_bridge::should_enable_bridge(&cfg, telegram_notify, no_telegram_notify);
             cfg.save(&cfg_path).map_err(|e| e.to_string())?;
             let cfg_display = cfg_path.display().to_string();
             let relay_url = cfg.effective_relay_url().to_string();
@@ -231,6 +244,9 @@ async fn run(cmd: Commands, cfg_path: PathBuf) -> Result<(), String> {
 
             if !no_relay {
                 spawn_relay_loop(ctx.clone(), relay_url.clone());
+            }
+            if enable_tg {
+                telegram_bridge::spawn_telegram_bridge(ctx.clone(), explicit_ws);
             }
 
             let app = build_router(ctx);

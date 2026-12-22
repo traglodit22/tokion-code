@@ -218,16 +218,21 @@ impl ApprovalBroker {
         let Some(entry) = guard.pending.remove(&decision.request_id) else {
             return false;
         };
-        if decision.approved
+        let should_remember = decision.approved
             && decision.remember_for_session
-            && entry.request.risk != ApprovalRisk::High
-        {
-            guard.remembered.insert((
-                entry.request.session_id.clone(),
-                entry.request.tool_name.clone(),
-            ));
+            && entry.request.risk != ApprovalRisk::High;
+        let session_id = entry.request.session_id.clone();
+        let tool_name = entry.request.tool_name.clone();
+        let delivered = entry.tx.send(decision).is_ok();
+        if delivered && should_remember {
+            guard.remembered.insert((session_id, tool_name));
         }
-        entry.tx.send(decision).is_ok()
+        delivered
+    }
+
+    pub async fn is_pending(&self, request_id: &str) -> bool {
+        let guard = self.inner.lock().await;
+        guard.pending.contains_key(request_id)
     }
 
     pub async fn cancel_request(&self, request_id: &str) {
