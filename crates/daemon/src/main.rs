@@ -1,0 +1,406 @@
+//! Tokion Code CLI & 24/7 agent meta-harness daemon.
+
+mod adapters;
+mod approval;
+mod config;
+mod http_server;
+mod relay_client;
+mod scheduler;
+mod service;
+mod session;
+mod worktree;
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand, ValueEnum};
+use qrcode::render::unicode;
+use qrcode::QrCode;
+use tokion_code_protocol::ApprovalPolicy;
+use tracing_subscriber::EnvFilter;
+
+use crate::adapters::check_binary_available;
+use crate::config::{default_config_path, DaemonConfig, ProviderPreset};
+use crate::http_server::build_router;
+use crate::relay_client::spawn_relay_loop;
+use crate::session::AppContext;
+
+#[derive(Parser)]
+#[command(
+    name = "tokion-code",
+    version,
+    about = "Open-source Rust meta-harness for AI coding agents (Claude Code, Codex CLI, OpenCode, PTY)"
+)]
+struct Cli {
+    /// Custom path to config.toml
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Clone, ValueEnum)]
+enum ProviderArg {
+    Apirf,
+    Tokion,
+    Custom,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Configure API provider (apirf | tokion | custom BYOK) and validate key
+    Login {
+        #[arg(long, value_enum, default_value = "apirf")]
+        provider: ProviderArg,
+        #[arg(long, env = "TOKION_API_KEY")]
+        api_key: String,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        openai_base_url: Option<String>,
+        #[arg(long)]
+        anthropic_base_url: Option<String>,
+    },
+    /// Run the 24/7 daemon with embedded Web/PWA UI and optional E2E relay
+    Serve {
+        #[arg(long, default_value = "127.0.0.1:7337")]
+        listen: SocketAddr,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        relay: Option<String>,
+        #[arg(long)]
+        no_relay: bool,
+        #[arg(long)]
+        policy: Option<String>,
+    },
+    /// Generate a 5-minute one-time E2E pairing URI and terminal QR code via running daemon
+    Pair {
+        #[arg(long, default_value = "http://127.0.0.1:7337")]
+        daemon_url: String,
+    },
+    /// Check installed agents, git, and config health
+    Doctor,
+    /// Manage paired remote devices
+    Devices {
+        #[arg(long, default_value = "http://127.0.0.1:7337")]
+        daemon_url: String,
+        #[command(subcommand)]
+        action: DevicesAction,
+    },
+    /// Print or install a 24/7 user service (systemd on Linux, launchd on macOS)
+    InstallService {
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        write: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum DevicesAction {
+    List,
+    Revoke {
+        client_id: String,
+        /// Edit config.toml directly only when daemon is stopped
+        #[arg(long)]
+        offline: bool,
+    },
+}
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+
+    let cli = Cli::parse();
+    let cfg_path = match cli.config.ok_or(()).or_else(|_| default_config_path()) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("Error resolving config path: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    if let Err(e) = run(cli.command, cfg_path).await {
+        eprintln!("Error: {e}");
+        std::process::exit(1);
+    }
+}
+
+async fn run(cmd: Commands, cfg_path: PathBuf) -> Result<(), String> {
+    match cmd {
+        Commands::Login {
+            provider,
+            api_key,
+            model,
+            openai_base_url,
+            anthropic_base_url,
+        } => {
+            let mut cfg = DaemonConfig::load_or_create(&cfg_path).map_err(|e| e.to_string())?;
+            let key = api_key.trim().to_string();
+            if key.is_empty() {
+                return Err("api_key cannot be empty".into());
+            }
+            let preset = match provider {
+                ProviderArg::Apirf => ProviderPreset::Apirf,
+                ProviderArg::Tokion => ProviderPreset::Tokion,
+                ProviderArg::Custom => ProviderPreset::Custom,
+            };
+            if preset != ProviderPreset::Custom {
+                let url = format!("{}/api/v1/account", preset.origin());
+                let resp = reqwest::Client::new()
+                    .get(&url)
+                    .bearer_auth(&key)
+                    .send()
+                    .await
+                    .map_err(|e| format!("failed to validate key: {e}"))?;
+                if !resp.status().is_success() {
+                    return Err(format!("API key rejected with HTTP {}", resp.status()));
+                }
+                if let Ok(v) = resp.json::<serde_json::Value>().await {
+                    let u = v.get("user").unwrap_or(&v);
+                    if let Some(rub) = u.get("balance_rub").and_then(|x| x.as_f64()) {
+                        println!("Key verified. Balance: {rub:.2} RUB");
+                    } else if let Some(usd) = u.get("balance_usd").and_then(|x| x.as_f64()) {
+                        println!("Key verified. Balance: ${usd:.4}");
+                    } else {
+                        println!("Key verified.");
+                    }
+                }
+            }
+            cfg.relay_url = preset.default_relay_url().to_string();
+            cfg.provider = preset;
+            cfg.api_key = key;
+            if let Some(m) = model {
+                cfg.default_model = m;
+            }
+            if let Some(u) = openai_base_url {
+                cfg.custom_openai_base_url = u;
+            }
+            if let Some(u) = anthropic_base_url {
+                cfg.custom_anthropic_base_url = u;
+            }
+            cfg.save(&cfg_path).map_err(|e| e.to_string())?;
+            println!("Saved config (chmod 600) to {}", cfg_path.display());
+            Ok(())
+        }
+        Commands::Serve {
+            listen,
+            workspace,
+            relay,
+            no_relay,
+            policy,
+        } => {
+            let mut cfg = DaemonConfig::load_or_create(&cfg_path).map_err(|e| e.to_string())?;
+            let ws_display = if let Some(ws) = workspace {
+                let canon_ws = std::fs::canonicalize(&ws).unwrap_or(ws);
+                if !cfg.allowed_roots.iter().any(|r| r == &canon_ws) {
+                    cfg.allowed_roots.push(canon_ws.clone());
+                }
+                canon_ws.display().to_string()
+            } else if !cfg.allowed_roots.is_empty() {
+                cfg.allowed_roots
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            } else {
+                return Err(
+                    "No allowed workspace configured. Pass --workspace <dir> explicitly.".into(),
+                );
+            };
+            if let Some(r) = relay {
+                cfg.relay_url = r;
+            }
+            if let Some(p) = policy {
+                cfg.approval_policy = match p.trim().to_ascii_lowercase().as_str() {
+                    "always_ask" | "always-ask" => ApprovalPolicy::AlwaysAsk,
+                    "auto_approve" | "auto-approve" => ApprovalPolicy::AutoApprove,
+                    _ => ApprovalPolicy::Safe,
+                };
+            }
+            cfg.save(&cfg_path).map_err(|e| e.to_string())?;
+            let cfg_display = cfg_path.display().to_string();
+            let relay_url = cfg.effective_relay_url().to_string();
+            let ctx = AppContext::new(cfg, cfg_path);
+
+            if !no_relay {
+                spawn_relay_loop(ctx.clone(), relay_url.clone());
+            }
+
+            let app = build_router(ctx);
+            let listener = tokio::net::TcpListener::bind(listen)
+                .await
+                .map_err(|e| format!("failed to bind {listen}: {e}"))?;
+            println!("Tokion Code daemon running at http://{listen}");
+            println!("Workspace allowed root: {ws_display}");
+            println!("Local auth token stored in {cfg_display} (chmod 600)");
+            if no_relay {
+                println!("E2E relay: disabled (--no-relay)");
+            } else {
+                println!("E2E relay: {relay_url}");
+            }
+            axum::serve(listener, app)
+                .await
+                .map_err(|e| format!("server error: {e}"))
+        }
+        Commands::Pair { daemon_url } => {
+            let cfg = DaemonConfig::load_or_create(&cfg_path).map_err(|e| e.to_string())?;
+            let url = format!("{}/api/pair", daemon_url.trim_end_matches('/'));
+            let resp = reqwest::Client::new()
+                .post(&url)
+                .bearer_auth(&cfg.local_auth_token)
+                .send()
+                .await
+                .map_err(|e| {
+                    format!("Could not reach running daemon at {url} ({e}). Start `tokion-code serve` first.")
+                })?;
+            if !resp.status().is_success() {
+                return Err(format!("daemon returned HTTP {}", resp.status()));
+            }
+            let data: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+            let uri_str = data
+                .get("uri")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "daemon response missing uri".to_string())?;
+            println!("\nScan with a Tokion Code client (valid 5 min):\n");
+            if let Ok(code) = QrCode::new(uri_str.as_bytes()) {
+                let art = code
+                    .render::<unicode::Dense1x2>()
+                    .dark_color(unicode::Dense1x2::Light)
+                    .light_color(unicode::Dense1x2::Dark)
+                    .build();
+                println!("{art}");
+            }
+            println!("\nURI: {uri_str}");
+            Ok(())
+        }
+        Commands::Doctor => {
+            let cfg = DaemonConfig::load_or_create(&cfg_path).ok();
+            println!("Tokion Code v{} doctor:", env!("CARGO_PKG_VERSION"));
+            for bin in ["git", "claude", "codex", "opencode", "aider"] {
+                match check_binary_available(bin) {
+                    Some(p) => println!("  [OK] {bin:<10} {}", p.display()),
+                    None => println!("  [--] {bin:<10} not found in PATH"),
+                }
+            }
+            if let Some(c) = cfg {
+                println!(
+                    "  [OK] config     {} ({:?})",
+                    cfg_path.display(),
+                    c.provider
+                );
+                println!(
+                    "  [OK] api_key    {}",
+                    if c.api_key.is_empty() {
+                        "not set (BYOK/login)"
+                    } else {
+                        "configured"
+                    }
+                );
+                println!("  [OK] devices    {} paired", c.paired_devices.len());
+            } else {
+                println!(
+                    "  [--] config     missing or unreadable at {}",
+                    cfg_path.display()
+                );
+            }
+            Ok(())
+        }
+        Commands::Devices { daemon_url, action } => {
+            let cfg = DaemonConfig::load_or_create(&cfg_path).map_err(|e| e.to_string())?;
+            let base = daemon_url.trim_end_matches('/');
+            match action {
+                DevicesAction::List => {
+                    if cfg.paired_devices.is_empty() {
+                        println!("No paired devices.");
+                    } else {
+                        for d in &cfg.paired_devices {
+                            println!("{}  {}  paired={}", d.client_id, d.name, d.paired_at);
+                        }
+                    }
+                    Ok(())
+                }
+                DevicesAction::Revoke { client_id, offline } => {
+                    if offline {
+                        let ctx = AppContext::new(cfg, cfg_path);
+                        if ctx.revoke_device(&client_id).await? {
+                            println!("Revoked device {client_id} in config.toml (offline mode)");
+                        } else {
+                            println!("Device {client_id} not found");
+                        }
+                        return Ok(());
+                    }
+                    let url = format!("{base}/api/devices/{client_id}");
+                    let resp = reqwest::Client::new()
+                        .delete(&url)
+                        .bearer_auth(&cfg.local_auth_token)
+                        .send()
+                        .await
+                        .map_err(|e| {
+                            format!("Could not reach running daemon at {url} ({e}). Stop the daemon or pass --offline.")
+                        })?;
+                    if !resp.status().is_success() {
+                        return Err(format!("daemon returned HTTP {}", resp.status()));
+                    }
+                    let body: serde_json::Value = resp.json().await.unwrap_or_default();
+                    if body.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                        println!("Revoked device {client_id} on running daemon");
+                    } else {
+                        println!("Device {client_id} not found");
+                    }
+                    Ok(())
+                }
+            }
+        }
+        Commands::InstallService { workspace, write } => {
+            let bin = std::env::current_exe().map_err(|e| e.to_string())?;
+            let ws_ref = workspace.as_deref();
+            #[cfg(target_os = "macos")]
+            {
+                let content = service::render_launchd_plist(&bin, &cfg_path, ws_ref);
+                if write {
+                    let home = std::env::var("HOME").map_err(|e| e.to_string())?;
+                    let target =
+                        PathBuf::from(home).join("Library/LaunchAgents/io.tokion.code.plist");
+                    if let Some(p) = target.parent() {
+                        std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+                    }
+                    std::fs::write(&target, content).map_err(|e| e.to_string())?;
+                    println!(
+                        "Wrote {}. Load with: launchctl load {}",
+                        target.display(),
+                        target.display()
+                    );
+                } else {
+                    println!("{content}");
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let content = service::render_systemd_unit(&bin, &cfg_path, ws_ref);
+                if write {
+                    let home = std::env::var("HOME").map_err(|e| e.to_string())?;
+                    let target =
+                        PathBuf::from(home).join(".config/systemd/user/tokion-code.service");
+                    if let Some(p) = target.parent() {
+                        std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+                    }
+                    std::fs::write(&target, content).map_err(|e| e.to_string())?;
+                    println!(
+                        "Wrote {}. Enable with: systemctl --user enable --now tokion-code",
+                        target.display()
+                    );
+                } else {
+                    println!("{content}");
+                }
+            }
+            Ok(())
+        }
+    }
+}

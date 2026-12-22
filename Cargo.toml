@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = ["crates/protocol", "crates/daemon"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/traglodit22/tokion-code"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+strip = true

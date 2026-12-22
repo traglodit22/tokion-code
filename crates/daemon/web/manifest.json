@@ -1,0 +1,9 @@
+{
+  "name": "Tokion Code",
+  "short_name": "Tokion Code",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0e0f14",
+  "theme_color": "#0e0f14",
+  "description": "E2E-encrypted remote control for AI coding agents"
+}

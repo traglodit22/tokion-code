@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+  <title>Tokion Code</title>
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="stylesheet" href="/app.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="dot" id="conn-dot"></span>
+      <strong>Tokion Code</strong>
+      <span class="muted small" id="daemon-label"></span>
+    </div>
+    <div class="actions">
+      <span class="pill" id="usage-pill">—</span>
+      <button type="button" class="btn-ghost" id="btn-pair">Pair QR</button>
+      <button type="button" class="btn-ghost" id="btn-auth">Token</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <aside class="sidebar">
+      <form id="new-session-form" class="card form">
+        <h3>New Session</h3>
+        <select id="agent-select">
+          <option value="claude_code">Claude Code (stream-json)</option>
+          <option value="codex_cli">Codex CLI (app-server)</option>
+          <option value="open_code">OpenCode (ACP)</option>
+          <option value="pty">PTY / Aider / Shell</option>
+        </select>
+        <input id="workspace-input" placeholder="/path/to/repo" required />
+        <input id="worktree-input" placeholder="worktree slug (optional)" />
+        <input id="model-input" placeholder="model (optional)" />
+        <textarea id="prompt-input" rows="2" placeholder="Initial prompt (optional)"></textarea>
+        <button type="submit" class="btn">Start Agent</button>
+      </form>
+
+      <div class="card">
+        <h3>Sessions</h3>
+        <div id="sessions-list" class="list"></div>
+      </div>
+
+      <div class="card">
+        <h3>Pending Approvals</h3>
+        <div id="approvals-list" class="list"></div>
+      </div>
+    </aside>
+
+    <section class="main-pane">
+      <div class="tabs">
+        <button type="button" class="tab active" data-tab="stream">Live Stream</button>
+        <button type="button" class="tab" data-tab="diff">Git Diff</button>
+        <button type="button" class="tab" data-tab="cron">Cron</button>
+        <span class="spacer"></span>
+        <button type="button" class="btn-danger small" id="btn-cancel" disabled>Stop</button>
+      </div>
+
+      <div id="pane-stream" class="pane active">
+        <pre id="stream-output" class="console">Select or start a session to begin.</pre>
+        <form id="chat-form" class="composer">
+          <input id="chat-input" placeholder="Send prompt or PTY input…" autocomplete="off" />
+          <button type="submit" class="btn">Send</button>
+        </form>
+      </div>
+
+      <div id="pane-diff" class="pane">
+        <div class="pane-bar">
+          <button type="button" class="btn-ghost" id="btn-refresh-diff">Refresh Diff</button>
+        </div>
+        <pre id="diff-status" class="console mini"></pre>
+        <pre id="diff-output" class="console"></pre>
+      </div>
+
+      <div id="pane-cron" class="pane">
+        <div id="cron-list" class="list"></div>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="pair-dialog" class="dialog">
+    <h3>Pair Phone / Remote Device</h3>
+    <p class="muted small">One-time E2E pairing code (X25519 + ChaCha20-Poly1305), valid 5 minutes.</p>
+    <div id="pair-qr" class="qr-box"></div>
+    <code id="pair-uri" class="uri-box"></code>
+    <div class="dialog-actions">
+      <button type="button" class="btn-ghost" id="pair-close">Close</button>
+    </div>
+  </dialog>
+
+  <script src="/app.js"></script>
+</body>
+</html>

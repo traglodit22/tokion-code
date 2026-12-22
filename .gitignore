@@ -1,0 +1,8 @@
+/target
+*.bak
+*.bak.*
+.env
+.env.*
+.tokion-worktrees/
+.DS_Store
+config.toml

@@ -1,0 +1,55 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            bin: tokion-code
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-latest
+            bin: tokion-code
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            bin: tokion-code
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            bin: tokion-code.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cross-compiler for aarch64-linux
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
+      - name: Build release binary
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: cargo build --release --package tokion-code --target ${{ matrix.target }}
+      - name: Package (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          tar -C target/${{ matrix.target }}/release -czf tokion-code-${{ matrix.target }}.tar.gz ${{ matrix.bin }}
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Compress-Archive -Path target/${{ matrix.target }}/release/${{ matrix.bin }} -DestinationPath tokion-code-${{ matrix.target }}.zip
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            tokion-code-*.tar.gz
+            tokion-code-*.zip
