@@ -2395,7 +2395,7 @@ dependencies = [
 
 [[package]]
 name = "tokion-code"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2427,7 +2427,7 @@ dependencies = [
 
 [[package]]
 name = "tokion-code-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chrono",
  "futures-util",
@@ -2451,7 +2451,7 @@ dependencies = [
 
 [[package]]
 name = "tokion-code-protocol"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
@@ -2467,7 +2467,7 @@ dependencies = [
 
 [[package]]
 name = "tokion-code-tui"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chrono",
  "crossterm",

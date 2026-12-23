@@ -9,23 +9,17 @@ permissions:
   contents: read
 
 jobs:
-  build:
+  build-linux-windows:
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            args: --target aarch64-apple-darwin
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            args: --target x86_64-apple-darwin
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            args: --target x86_64-pc-windows-msvc
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             args: --target x86_64-unknown-linux-gnu
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            args: --target x86_64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -55,10 +49,25 @@ jobs:
       - name: Collect desktop installers & checksums
         shell: bash
         run: |
+          set -euo pipefail
+          shopt -s nullglob
           mkdir -p desktop-dist
-          find apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle \
-            -type f \( -name '*.dmg' -o -name '*.msi' -o -name '*.exe' -o -name '*.AppImage' -o -name '*.deb' \) \
-            -exec cp {} desktop-dist/ \;
+          BUNDLE_DIR="apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle"
+          COUNT=0
+          while IFS= read -r -d '' f; do
+            base="$(basename "$f")"
+            dest="${base// /-}"
+            if [ -e "desktop-dist/$dest" ]; then
+              echo "Normalized filename collision: $dest (from $f)" >&2
+              exit 1
+            fi
+            cp "$f" "desktop-dist/$dest"
+            COUNT=$((COUNT + 1))
+          done < <(find "$BUNDLE_DIR" -type f \( -name '*.msi' -o -name '*.exe' -o -name '*.AppImage' -o -name '*.deb' \) -print0)
+          if [ "$COUNT" -eq 0 ]; then
+            echo "No desktop installers found in $BUNDLE_DIR" >&2
+            exit 1
+          fi
           (cd desktop-dist && for f in *; do
             if command -v sha256sum >/dev/null 2>&1; then
               sha256sum "$f" > "${f}.sha256"
@@ -69,21 +78,126 @@ jobs:
           ls -la desktop-dist
       - uses: actions/upload-artifact@v4
         with:
-          name: desktop-${{ matrix.target }}
+          name: desktop-fast-${{ matrix.target }}
           path: desktop-dist/*
           if-no-files-found: error
 
-  publish:
+  publish-linux-windows:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: build-linux-windows
     permissions:
       contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: desktop-fast-*
           path: desktop-dist
           merge-multiple: true
-      - uses: softprops/action-gh-release@v2
+      - name: Publish Linux & Windows Desktop assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3 4 5; do
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              break
+            fi
+            if gh release create "$TAG" --title "Tokion Code $TAG" --generate-notes --verify-tag; then
+              break
+            fi
+            sleep 2
+          done
+          gh release view "$TAG" >/dev/null
+          gh release upload "$TAG" desktop-dist/* --clobber
+
+  build-macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            args: --target aarch64-apple-darwin
+            arch_label: aarch64
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            args: --target x86_64-apple-darwin
+            arch_label: x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
         with:
-          files: desktop-dist/*
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri -> target
+      - name: Install UI & Desktop dependencies
+        run: |
+          pnpm --dir apps/ui install --frozen-lockfile
+          pnpm --dir apps/desktop install --frozen-lockfile
+      - name: Build Tauri macOS app bundle
+        run: pnpm --dir apps/desktop tauri build --bundles app ${{ matrix.args }}
+      - name: Package DMG & checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').version")"
+          APP_PATH="apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/macos/Tokion Code.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "App bundle not found at $APP_PATH" >&2
+            exit 1
+          fi
+          rm -rf dmg-staging desktop-dist
+          mkdir -p dmg-staging desktop-dist
+          cp -R "$APP_PATH" dmg-staging/
+          ln -s /Applications dmg-staging/Applications
+          DMG_NAME="Tokion-Code_${VERSION}_${{ matrix.arch_label }}.dmg"
+          hdiutil create -volname "Tokion Code" -srcfolder dmg-staging -ov -format UDZO "desktop-dist/${DMG_NAME}"
+          (cd desktop-dist && shasum -a 256 "${DMG_NAME}" > "${DMG_NAME}.sha256")
+          ls -la desktop-dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-macos-${{ matrix.target }}
+          path: desktop-dist/*
+          if-no-files-found: error
+
+  publish-macos:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build-macos
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-macos-*
+          path: desktop-dist
+          merge-multiple: true
+      - name: Publish macOS Desktop assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3 4 5; do
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              break
+            fi
+            if gh release create "$TAG" --title "Tokion Code $TAG" --generate-notes --verify-tag; then
+              break
+            fi
+            sleep 2
+          done
+          gh release view "$TAG" >/dev/null
+          gh release upload "$TAG" desktop-dist/* --clobber

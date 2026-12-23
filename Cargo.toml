@@ -4,7 +4,7 @@ members = ["crates/protocol", "crates/core", "crates/tui", "crates/daemon"]
 exclude = ["apps/desktop/src-tauri"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/traglodit22/tokion-code"
