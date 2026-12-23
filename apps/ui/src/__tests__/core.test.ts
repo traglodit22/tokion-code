@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { extractMentionQuery, parseFileLineRef } from "../components/ChatPane";
 import { parseStatusLines } from "../components/DiffPane";
 import { filterDropdownOptions } from "../components/ui/Dropdown";
 import { normalizeLang, t } from "../lib/i18n";
@@ -143,5 +144,40 @@ describe("i18n and UI helpers", () => {
       { status: "M", path: "src/App.tsx" },
       { status: "??", path: "README.md" },
     ]);
+  });
+
+  it("hydrates image blocks and parses @mention + file:line tokens", () => {
+    const msgs: SessionMessage[] = [
+      {
+        id: "m-img",
+        session_id: "s1",
+        role: "user",
+        content_json: JSON.stringify([
+          { type: "image", media_type: "image/png", data_base64: "iVBORw0KGgo=" },
+          { type: "text", text: "Fix this layout" },
+        ]),
+        input_tokens: 0,
+        output_tokens: 0,
+        cost_micros: 0,
+        created_at: "",
+      },
+    ];
+    const entries = hydrateMessagesToChat(msgs);
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({
+      kind: "user",
+      text: "Fix this layout",
+      images: [{ media_type: "image/png", data_base64: "iVBORw0KGgo=" }],
+    });
+
+    expect(extractMentionQuery("check @src/app", 14)).toEqual({ start: 6, query: "src/app" });
+    expect(extractMentionQuery("plain text", 10)).toBeNull();
+    expect(parseFileLineRef("crates/core/src/engine.rs:42")).toEqual({
+      path: "crates/core/src/engine.rs",
+      line: 42,
+    });
+    expect(parseFileLineRef("not-a-file-ref")).toBeNull();
+    expect(t("en", "tab_memory")).toBe("Memory");
+    expect(t("ru", "tab_memory")).toBe("Память");
   });
 });

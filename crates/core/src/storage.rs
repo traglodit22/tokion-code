@@ -478,6 +478,14 @@ impl SessionStore {
             .map_err(|e| e.to_string())?;
         Ok(changed > 0)
     }
+
+    pub fn delete_message(&self, message_id: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|_| "sqlite mutex poisoned")?;
+        let changed = conn
+            .execute("DELETE FROM messages WHERE id = ?1", params![message_id])
+            .map_err(|e| e.to_string())?;
+        Ok(changed > 0)
+    }
 }
 
 fn usd_to_micros(usd: f64) -> i64 {

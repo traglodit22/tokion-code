@@ -156,6 +156,19 @@ pub fn builtin_tool_specs(include_subagent: bool) -> Vec<ToolSpec> {
                 "required": ["url"]
             }),
         },
+        ToolSpec {
+            name: "memory".into(),
+            description: "Read, append, or replace persistent global or project memory (persists across sessions).".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["read", "append", "replace"] },
+                    "scope": { "type": "string", "enum": ["project", "global"] },
+                    "content": { "type": "string", "description": "Note to append or full markdown content for replace" }
+                },
+                "required": ["action", "scope"]
+            }),
+        },
     ];
     if include_subagent {
         tools.push(ToolSpec {
@@ -406,6 +419,75 @@ pub async fn execute_builtin_tool(
                 .unwrap_or(12_000) as usize;
             gate_approval(ctx, "web_fetch", url).await?;
             Ok((fetch_url_text(url, max_chars).await?, None))
+        }
+        "memory" => {
+            let action = req_str(input, "action")?;
+            let scope = req_str(input, "scope")?;
+            if !matches!(scope, "project" | "global") {
+                return Err("memory scope must be 'project' or 'global'".into());
+            }
+            match action {
+                "read" => {
+                    if ctx.policy == ApprovalPolicy::AlwaysAsk {
+                        gate_approval(ctx, "memory:read", &format!("read {scope} memory")).await?;
+                    }
+                    let txt = if scope == "global" {
+                        crate::memory::load_global_memory()
+                    } else {
+                        crate::memory::load_project_memory(ctx.guard.root())
+                    };
+                    if txt.is_empty() {
+                        Ok((format!("({scope} memory is empty)"), None))
+                    } else {
+                        Ok((txt, None))
+                    }
+                }
+                "append" => {
+                    if ctx.mode != AgentMode::Build {
+                        return Err(format!(
+                            "memory append is disabled in {:?} mode; switch to /build to modify memory",
+                            ctx.mode
+                        ));
+                    }
+                    let content = req_str(input, "content")?;
+                    if ctx.policy == ApprovalPolicy::AlwaysAsk || scope == "global" {
+                        gate_approval(
+                            ctx,
+                            &format!("memory:append:{scope}"),
+                            &format!("append {scope}: {content}"),
+                        )
+                        .await?;
+                    }
+                    if scope == "global" {
+                        crate::memory::append_global_memory(content)?;
+                    } else {
+                        crate::memory::append_project_memory(ctx.guard.root(), content)?;
+                    }
+                    Ok((format!("Saved note to {scope} memory."), None))
+                }
+                "replace" => {
+                    if ctx.mode != AgentMode::Build {
+                        return Err(format!(
+                            "memory replace is disabled in {:?} mode; switch to /build to modify memory",
+                            ctx.mode
+                        ));
+                    }
+                    let content = req_str(input, "content")?;
+                    gate_approval(
+                        ctx,
+                        &format!("memory:replace:{scope}"),
+                        &format!("replace {scope} memory ({} bytes)", content.len()),
+                    )
+                    .await?;
+                    if scope == "global" {
+                        crate::memory::save_global_memory(content)?;
+                    } else {
+                        crate::memory::save_project_memory(ctx.guard.root(), content)?;
+                    }
+                    Ok((format!("Updated {scope} memory."), None))
+                }
+                other => Err(format!("unknown memory action: {other}")),
+            }
         }
         other => Err(format!("unknown built-in tool: {other}")),
     }

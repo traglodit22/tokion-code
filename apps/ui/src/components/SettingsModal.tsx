@@ -1,5 +1,6 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import {
+  Brain,
   CheckCircle2,
   Download,
   ExternalLink,
@@ -16,6 +17,7 @@ import type {
   AppConfigPublic,
   ApprovalPolicy,
   ConnectionTestResult,
+  MemoryBundle,
   ModelInfo,
   ProviderPreset,
   SaveConfigInput,
@@ -32,11 +34,14 @@ import { Toggle } from "./ui/Toggle";
 interface SettingsModalProps {
   config: AppConfigPublic;
   models: ModelInfo[];
+  workspace: string;
   initialTab: SettingsTab;
   transportKind: "tauri" | "web";
   updateInfo: UpdateCheckResult | null;
   onSave: (input: SaveConfigInput) => Promise<void>;
   onTestConnection: (input: TestConnectionInput) => Promise<ConnectionTestResult>;
+  onGetMemory: () => Promise<MemoryBundle>;
+  onSaveMemory: (scope: "global" | "project", content: string) => Promise<MemoryBundle>;
   onCheckUpdates: () => Promise<UpdateCheckResult>;
   onInstallSignedUpdate: (onProgress: (pct: number | null) => void) => Promise<boolean>;
   onClose: () => void;
@@ -45,11 +50,14 @@ interface SettingsModalProps {
 export function SettingsModal({
   config,
   models,
+  workspace,
   initialTab,
   transportKind,
   updateInfo,
   onSave,
   onTestConnection,
+  onGetMemory,
+  onSaveMemory,
   onCheckUpdates,
   onInstallSignedUpdate,
   onClose,
@@ -85,6 +93,50 @@ export function SettingsModal({
   const [installingUpd, setInstallingUpd] = useState(false);
   const [updPct, setUpdPct] = useState<number | null>(null);
   const [updErr, setUpdErr] = useState("");
+
+  const [globalMem, setGlobalMem] = useState("");
+  const [projectMem, setProjectMem] = useState("");
+  const [memLoaded, setMemLoaded] = useState(false);
+  const [memSavedScope, setMemSavedScope] = useState<string | null>(null);
+  const [memErr, setMemErr] = useState("");
+
+  useEffect(() => {
+    if (tab !== "memory") return;
+    let alive = true;
+    setMemErr("");
+    setMemLoaded(false);
+    void onGetMemory()
+      .then((m) => {
+        if (alive) {
+          setGlobalMem(m.global_memory);
+          setProjectMem(m.project_memory);
+          setMemLoaded(true);
+        }
+      })
+      .catch((e) => {
+        if (alive) setMemErr(e instanceof Error ? e.message : String(e));
+      });
+    return () => {
+      alive = false;
+    };
+  }, [tab, workspace, onGetMemory]);
+
+  const handleSaveMemoryScope = async (scope: "global" | "project") => {
+    if (!memLoaded) return;
+    setMemErr("");
+    setMemSavedScope(null);
+    try {
+      const content = scope === "global" ? globalMem : projectMem;
+      const res = await onSaveMemory(scope, content);
+      // Update only the scope that was saved so the other editor is never overwritten.
+      if (scope === "global") setGlobalMem(res.global_memory);
+      else setProjectMem(res.project_memory);
+      setMemSavedScope(scope);
+      setTimeout(() => setMemSavedScope(null), 1800);
+    } catch (e) {
+      setMemErr(e instanceof Error ? e.message : String(e));
+    }
+  };
 
   const modelOptions = (() => {
     const map = new Map<string, { value: string; label: string; badge?: string }>();
@@ -188,6 +240,7 @@ export function SettingsModal({
     { id: "general", label: t(lang, "tab_general"), icon: <SlidersHorizontal size={15} /> },
     { id: "provider", label: t(lang, "tab_provider"), icon: <KeyRound size={15} /> },
     { id: "agent", label: t(lang, "tab_agent"), icon: <Shield size={15} /> },
+    { id: "memory", label: t(lang, "tab_memory"), icon: <Brain size={15} /> },
     { id: "updates", label: t(lang, "tab_updates"), icon: <Download size={15} /> },
   ];
 
@@ -500,6 +553,62 @@ export function SettingsModal({
                       ))}
                     </div>
                   )}
+                </div>
+              </div>
+            )}
+
+            {tab === "memory" && (
+              <div className="settings-stack">
+                {memErr && <div className="banner-err">{memErr}</div>}
+                <div className="field">
+                  <label>
+                    {t(lang, "global_memory")} ({new TextEncoder().encode(globalMem).length} / 32768 B)
+                  </label>
+                  <p className="field-hint">{t(lang, "global_memory_desc")}</p>
+                  <textarea
+                    className="memory-textarea mono"
+                    value={globalMem}
+                    onChange={(e) => setGlobalMem(e.target.value)}
+                    placeholder={t(lang, "memory_placeholder")}
+                    rows={6}
+                  />
+                  <div className="mem-actions">
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      disabled={!memLoaded}
+                      onClick={() => void handleSaveMemoryScope("global")}
+                    >
+                      {memSavedScope === "global" ? t(lang, "saved") : t(lang, "memory_save")}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="field">
+                  <label>
+                    {t(lang, "project_memory")} ({new TextEncoder().encode(projectMem).length} / 32768 B)
+                  </label>
+                  <p className="field-hint">
+                    {workspace ? t(lang, "project_memory_desc") : t(lang, "memory_no_ws")}
+                  </p>
+                  <textarea
+                    className="memory-textarea mono"
+                    value={projectMem}
+                    onChange={(e) => setProjectMem(e.target.value)}
+                    placeholder={t(lang, "memory_placeholder")}
+                    disabled={!workspace}
+                    rows={6}
+                  />
+                  <div className="mem-actions">
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      disabled={!workspace || !memLoaded}
+                      onClick={() => void handleSaveMemoryScope("project")}
+                    >
+                      {memSavedScope === "project" ? t(lang, "saved") : t(lang, "memory_save")}
+                    </button>
+                  </div>
                 </div>
               </div>
             )}

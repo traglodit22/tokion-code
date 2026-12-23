@@ -17,7 +17,13 @@ use tokion_code_core::detect_lsp_servers;
 use tokion_code_core::engine::{
     spawn_native_agent, NativeAgentConfig, NativeAgentControl, NativeAgentHandle,
 };
-use tokion_code_core::provider::fetch_models;
+use tokion_code_core::memory::{
+    discover_slash_commands, load_global_memory, load_project_memory, save_global_memory,
+    save_project_memory,
+};
+use tokion_code_core::provider::{
+    fetch_models, validate_image_attachment, ImageAttachment, MAX_IMAGES_PER_PROMPT,
+};
 use tokion_code_core::storage::SessionStore;
 use tokion_code_protocol::{
     AgentKind, AgentMode, ApprovalDecision, CheckpointInfo, DaemonEvent, ModelInfo, SessionMessage,
@@ -111,6 +117,21 @@ pub struct UpdateCheckResult {
     pub notes: String,
     pub published_at: Option<String>,
     pub platform: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SlashCommandInfo {
+    pub name: String,
+    pub description: String,
+    pub scope: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MemoryBundle {
+    pub global_memory: String,
+    pub project_memory: String,
+    pub global_bytes: usize,
+    pub project_bytes: usize,
 }
 
 #[derive(Deserialize)]
@@ -509,8 +530,16 @@ async fn get_config(state: State<'_, Arc<DesktopState>>) -> Result<AppConfigPubl
 #[tauri::command]
 async fn save_config(
     state: State<'_, Arc<DesktopState>>,
-    input: SaveConfigInput,
+    mut input: SaveConfigInput,
 ) -> Result<AppConfigPublic, String> {
+    if let Some(ref ws) = input.last_workspace {
+        let trimmed = ws.trim();
+        if !trimmed.is_empty() {
+            // Only allow persisting workspaces explicitly authorized via the native folder picker.
+            let canon = state.ensure_allowed_workspace(trimmed).await?;
+            input.last_workspace = Some(canon.to_string_lossy().to_string());
+        }
+    }
     let mut cfg_guard = state.config.write().await;
     // Re-read disk first so concurrent CLI updates (paired_devices, cron_jobs) are preserved.
     let mut next =
@@ -816,23 +845,199 @@ async fn send_prompt(
     state: State<'_, Arc<DesktopState>>,
     session_id: String,
     text: String,
+    images: Option<Vec<ImageAttachment>>,
 ) -> Result<(), String> {
     let trimmed = text.trim();
-    if trimmed.is_empty() {
+    let imgs = images.unwrap_or_default();
+    if trimmed.is_empty() && imgs.is_empty() {
         return Ok(());
+    }
+    if imgs.len() > MAX_IMAGES_PER_PROMPT {
+        return Err(format!("Too many images (max {MAX_IMAGES_PER_PROMPT})"));
+    }
+    for img in &imgs {
+        validate_image_attachment(img)?;
     }
     if !trimmed.starts_with('/') {
         let mut sessions = state.sessions.lock().await;
         if let Some(s) = sessions.get_mut(&session_id) {
             if s.title == "New session" {
-                s.title = trimmed.chars().take(48).collect();
+                let fallback = if trimmed.is_empty() {
+                    "[Image]"
+                } else {
+                    trimmed
+                };
+                s.title = fallback.chars().take(48).collect();
                 s.updated_at = Utc::now();
                 let _ = state.store.upsert_session(s);
             }
         }
     }
     let handle = state.ensure_handle(&session_id).await?;
-    handle.try_send(NativeAgentControl::Prompt(trimmed.to_string()))
+    if imgs.is_empty() {
+        handle.try_send(NativeAgentControl::Prompt(trimmed.to_string()))
+    } else {
+        handle.try_send(NativeAgentControl::PromptWithImages {
+            text: trimmed.to_string(),
+            images: imgs,
+        })
+    }
+}
+
+pub fn search_workspace_files_impl(workspace: &Path, query: &str, limit: usize) -> Vec<String> {
+    let Ok(canon_root) = std::fs::canonicalize(workspace) else {
+        return Vec::new();
+    };
+    let q = query.trim().to_ascii_lowercase();
+    let cap = limit.clamp(1, 50);
+    let mut scored: Vec<(u8, String)> = Vec::new();
+    let mut scanned = 0usize;
+
+    let walker = ignore::WalkBuilder::new(&canon_root)
+        .follow_links(false)
+        .hidden(false)
+        .filter_entry(|e| {
+            let name = e.file_name().to_string_lossy();
+            !IGNORED_DIRS.contains(&name.as_ref())
+        })
+        .build();
+
+    for entry in walker.flatten() {
+        if scanned >= 4000 {
+            break;
+        }
+        let Some(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        scanned += 1;
+        let Ok(rel) = entry.path().strip_prefix(&canon_root) else {
+            continue;
+        };
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if q.is_empty() {
+            scored.push((2, rel_str));
+            continue;
+        }
+        let rel_lc = rel_str.to_ascii_lowercase();
+        let name_lc = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        let score = if name_lc == q {
+            0
+        } else if name_lc.starts_with(&q) {
+            1
+        } else if name_lc.contains(&q) {
+            2
+        } else if rel_lc.contains(&q) {
+            3
+        } else {
+            continue;
+        };
+        scored.push((score, rel_str));
+    }
+    scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().take(cap).map(|(_, p)| p).collect()
+}
+
+#[tauri::command]
+async fn search_workspace_files(
+    state: State<'_, Arc<DesktopState>>,
+    workspace: String,
+    query: String,
+    limit: Option<usize>,
+) -> Result<Vec<String>, String> {
+    let canon = state.ensure_allowed_workspace(&workspace).await?;
+    let lim = limit.unwrap_or(24);
+    tokio::task::spawn_blocking(move || search_workspace_files_impl(&canon, &query, lim))
+        .await
+        .map_err(|e| format!("file search failed: {e}"))
+}
+
+#[tauri::command]
+async fn list_slash_commands(
+    state: State<'_, Arc<DesktopState>>,
+    workspace: Option<String>,
+) -> Result<Vec<SlashCommandInfo>, String> {
+    let mut out = vec![
+        ("build", "Switch to BUILD mode (read & write)"),
+        ("plan", "Switch to PLAN mode (read-only)"),
+        ("review", "Switch to REVIEW mode (read-only audit)"),
+        ("compact", "Compact conversation history to save context"),
+        ("undo", "Restore files to the latest Git checkpoint"),
+        ("clear", "Clear current session message history"),
+        ("model", "Switch active model: /model <id>"),
+        (
+            "remember",
+            "Save note to memory: /remember [--global] <note>",
+        ),
+        ("memory", "Show persistent global & project memory"),
+        ("help", "Show all available commands"),
+    ]
+    .into_iter()
+    .map(|(name, desc)| SlashCommandInfo {
+        name: name.to_string(),
+        description: desc.to_string(),
+        scope: "builtin".to_string(),
+    })
+    .collect::<Vec<_>>();
+
+    if let Some(ws) = workspace.filter(|s| !s.trim().is_empty()) {
+        let canon = state.ensure_allowed_workspace(&ws).await?;
+        for c in discover_slash_commands(&canon) {
+            out.push(SlashCommandInfo {
+                name: c.name,
+                description: c.description,
+                scope: c.scope,
+            });
+        }
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+async fn get_memory(
+    state: State<'_, Arc<DesktopState>>,
+    workspace: Option<String>,
+) -> Result<MemoryBundle, String> {
+    let global_memory = load_global_memory();
+    let project_memory = match workspace.filter(|s| !s.trim().is_empty()) {
+        Some(ws) => {
+            let canon = state.ensure_allowed_workspace(&ws).await?;
+            load_project_memory(&canon)
+        }
+        None => String::new(),
+    };
+    Ok(MemoryBundle {
+        global_bytes: global_memory.len(),
+        project_bytes: project_memory.len(),
+        global_memory,
+        project_memory,
+    })
+}
+
+#[tauri::command]
+async fn save_memory(
+    state: State<'_, Arc<DesktopState>>,
+    scope: String,
+    workspace: Option<String>,
+    content: String,
+) -> Result<MemoryBundle, String> {
+    match scope.as_str() {
+        "global" => {
+            save_global_memory(&content)?;
+        }
+        "project" => {
+            let ws = workspace
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "Workspace is required for project memory".to_string())?;
+            let canon = state.ensure_allowed_workspace(ws).await?;
+            save_project_memory(&canon, &content)?;
+        }
+        _ => return Err("Memory scope must be 'global' or 'project'".into()),
+    }
+    get_memory(state, workspace).await
 }
 
 #[tauri::command]
@@ -1111,6 +1316,10 @@ pub fn run() {
             compact_session,
             list_workspace_dir,
             read_workspace_file,
+            search_workspace_files,
+            list_slash_commands,
+            get_memory,
+            save_memory,
             get_workspace_context,
             get_workspace_diff,
             check_release_update,
@@ -1182,5 +1391,18 @@ mod tests {
         assert!(is_newer("1.0.0", "0.9.9"));
         assert!(!is_newer("v0.3.0", "0.3.0"));
         assert!(!is_newer("v0.2.9", "0.3.0"));
+    }
+
+    #[test]
+    fn search_workspace_files_ranks_and_ignores_noise() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join("src/ui")).unwrap();
+        std::fs::create_dir_all(ws.path().join("node_modules/foo")).unwrap();
+        std::fs::write(ws.path().join("src/ui/ChatPane.tsx"), "").unwrap();
+        std::fs::write(ws.path().join("src/main.rs"), "").unwrap();
+        std::fs::write(ws.path().join("node_modules/foo/ChatPane.tsx"), "").unwrap();
+
+        let res = search_workspace_files_impl(ws.path(), "chat", 10);
+        assert_eq!(res, vec!["src/ui/ChatPane.tsx"]);
     }
 }

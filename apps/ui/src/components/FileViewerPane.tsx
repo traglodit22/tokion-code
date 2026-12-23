@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AtSign, Check, Copy, FileCode2 } from "lucide-react";
 import { t } from "../lib/i18n";
 import type { UiLanguage, WorkspaceFileContent } from "../types";
@@ -6,11 +6,19 @@ import type { UiLanguage, WorkspaceFileContent } from "../types";
 interface FileViewerPaneProps {
   lang: UiLanguage;
   file: WorkspaceFileContent | null;
+  highlightLine?: number | null;
   onMention: (relPath: string) => void;
 }
 
-export function FileViewerPane({ lang, file, onMention }: FileViewerPaneProps) {
+export function FileViewerPane({ lang, file, highlightLine, onMention }: FileViewerPaneProps) {
   const [copied, setCopied] = useState(false);
+  const hlRef = useRef<HTMLTableRowElement>(null);
+
+  useEffect(() => {
+    if (highlightLine && hlRef.current) {
+      hlRef.current.scrollIntoView({ block: "center", behavior: "smooth" });
+    }
+  }, [file?.rel_path, highlightLine]);
 
   if (!file) {
     return (
@@ -61,12 +69,20 @@ export function FileViewerPane({ lang, file, onMention }: FileViewerPaneProps) {
         ) : (
           <table className="code-table">
             <tbody>
-              {lines.map((ln, idx) => (
-                <tr key={idx}>
-                  <td className="line-num">{idx + 1}</td>
-                  <td className="line-code">{ln || " "}</td>
-                </tr>
-              ))}
+              {lines.map((ln, idx) => {
+                const lineNo = idx + 1;
+                const isHl = highlightLine === lineNo;
+                return (
+                  <tr
+                    key={idx}
+                    ref={isHl ? hlRef : undefined}
+                    className={isHl ? "line-highlight" : undefined}
+                  >
+                    <td className="line-num">{lineNo}</td>
+                    <td className="line-code">{ln || " "}</td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         )}

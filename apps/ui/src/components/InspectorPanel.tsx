@@ -1,5 +1,6 @@
 import { useState } from "react";
 import {
+  Brain,
   CheckCircle2,
   Circle,
   Clock,
@@ -28,6 +29,7 @@ interface InspectorPanelProps {
   onUndoCheckpoint: (id: string) => void;
   onOpenDiff: () => void;
   onOpenFile: (relPath: string) => void;
+  onOpenMemory: () => void;
 }
 
 export function InspectorPanel({
@@ -40,6 +42,7 @@ export function InspectorPanel({
   onUndoCheckpoint,
   onOpenDiff,
   onOpenFile,
+  onOpenMemory,
 }: InspectorPanelProps) {
   const [confirmCpId, setConfirmCpId] = useState<string | null>(null);
   if (!open) return null;
@@ -210,6 +213,10 @@ export function InspectorPanel({
             </span>
             <span className="insp-meta-val">{context.mcp_count}</span>
           </div>
+          <button type="button" className="btn-ghost btn-full" onClick={onOpenMemory}>
+            <Brain size={13} />
+            {t(lang, "memory_link")}
+          </button>
         </div>
       </section>
     </aside>

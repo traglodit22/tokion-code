@@ -107,6 +107,9 @@ pub struct DaemonConfig {
     pub lsp_enabled: bool,
     #[serde(default)]
     pub thinking_budget: Option<u32>,
+    /// Preserves desktop UI settings (`ui_theme`, `ui_language`, `recent_workspaces`, etc.).
+    #[serde(flatten)]
+    pub extra: toml::Table,
 }
 
 fn default_true() -> bool {
@@ -142,6 +145,7 @@ impl DaemonConfig {
             mcp_servers: Vec::new(),
             lsp_enabled: true,
             thinking_budget: None,
+            extra: toml::Table::new(),
         }
     }
 

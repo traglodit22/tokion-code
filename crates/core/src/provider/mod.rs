@@ -10,8 +10,9 @@ use tokio::sync::mpsc;
 use tokion_code_protocol::ModelInfo;
 
 pub use types::{
-    choose_protocol, ContentBlock, LlmMessage, LlmProtocol, LlmRole, ProviderConfig, StreamEvent,
-    ToolSpec,
+    choose_protocol, validate_image_attachment, ContentBlock, ImageAttachment, LlmMessage,
+    LlmProtocol, LlmRole, ProviderConfig, StreamEvent, ToolSpec, MAX_IMAGES_PER_PROMPT,
+    MAX_IMAGE_BASE64_BYTES,
 };
 
 pub const MAX_SSE_BUFFER_BYTES: usize = 4 * 1024 * 1024;

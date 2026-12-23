@@ -18,13 +18,18 @@ use tokion_code_protocol::{
 use crate::approval::ApprovalBroker;
 use crate::checkpoint;
 use crate::context::{
-    build_system_prompt, compact_history, estimate_tokens, load_project_instructions,
-    COMPACT_THRESHOLD_TOKENS,
+    build_system_prompt, build_system_prompt_with_memory, compact_history, estimate_tokens,
+    load_project_instructions, COMPACT_THRESHOLD_TOKENS,
 };
 use crate::lsp::check_file_diagnostics;
 use crate::mcp::McpManager;
+use crate::memory::{
+    append_global_memory, append_project_memory, discover_slash_commands, expand_custom_command,
+    format_memory_for_prompt, load_global_memory, load_project_memory,
+};
 use crate::provider::{
-    stream_completion, ContentBlock, LlmMessage, LlmRole, ProviderConfig, StreamEvent, ToolSpec,
+    stream_completion, validate_image_attachment, ContentBlock, ImageAttachment, LlmMessage,
+    LlmRole, ProviderConfig, StreamEvent, ToolSpec, MAX_IMAGES_PER_PROMPT,
 };
 use crate::storage::SessionStore;
 use crate::tools::{
@@ -52,6 +57,10 @@ pub struct NativeAgentConfig {
 
 pub enum NativeAgentControl {
     Prompt(String),
+    PromptWithImages {
+        text: String,
+        images: Vec<ImageAttachment>,
+    },
     SetMode(AgentMode),
     UndoCheckpoint(String),
     Compact,
@@ -140,6 +149,7 @@ pub fn spawn_native_agent(cfg: NativeAgentConfig) -> Result<NativeAgentHandle, S
                         &mut history,
                         (&mut total_in, &mut total_out, &mut total_cached),
                         prompt,
+                        Vec::new(),
                         &token,
                     )
                     .await;
@@ -185,6 +195,39 @@ pub fn spawn_native_agent(cfg: NativeAgentConfig) -> Result<NativeAgentHandle, S
                         &mut history,
                         (&mut total_in, &mut total_out, &mut total_cached),
                         text,
+                        Vec::new(),
+                        &token,
+                    )
+                    .await;
+                    if token.is_cancelled() {
+                        cancel_req_task.store(false, Ordering::Release);
+                    }
+                }
+                NativeAgentControl::PromptWithImages { text, images } => {
+                    if cancel_req_task.swap(false, Ordering::AcqRel) {
+                        let _ = cfg
+                            .events_tx
+                            .send(DaemonEvent::SessionStatusChanged {
+                                session_id: cfg.session_id.clone(),
+                                status: SessionStatus::Canceled,
+                                reason: Some("Canceled by user".into()),
+                            })
+                            .await;
+                        continue;
+                    }
+                    let token = fresh_cancel(&cancel_slot_task);
+                    run_user_input(
+                        &http,
+                        &mut provider,
+                        &mut mode,
+                        &guard,
+                        &cfg,
+                        &mcp,
+                        &project_instructions,
+                        &mut history,
+                        (&mut total_in, &mut total_out, &mut total_cached),
+                        text,
+                        images,
                         &token,
                     )
                     .await;
@@ -318,15 +361,29 @@ async fn run_user_input(
     history: &mut Vec<LlmMessage>,
     totals: (&mut u64, &mut u64, &mut u64),
     raw_input: String,
+    images: Vec<ImageAttachment>,
     cancel: &CancellationToken,
 ) {
     let trimmed = raw_input.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() && images.is_empty() {
         return;
     }
 
-    // Handle built-in slash commands locally without burning tokens.
-    if trimmed.starts_with('/') {
+    let mut effective_prompt = trimmed.to_string();
+
+    if !images.is_empty() && trimmed.starts_with('/') {
+        let _ = cfg
+            .events_tx
+            .send(DaemonEvent::Error {
+                session_id: Some(cfg.session_id.clone()),
+                message: "Slash commands cannot be combined with image attachments.".into(),
+            })
+            .await;
+        return;
+    }
+
+    // Handle built-in and custom slash commands when no images are attached.
+    if images.is_empty() && trimmed.starts_with('/') {
         match trimmed {
             "/plan" => {
                 *mode = AgentMode::Plan;
@@ -461,11 +518,33 @@ async fn run_user_input(
                 }
                 return;
             }
+            "/memory" => {
+                let g = load_global_memory();
+                let p = load_project_memory(guard.root());
+                let body = format_memory_for_prompt(&g, &p);
+                let msg = if body.is_empty() {
+                    "Persistent memory is empty. Use `/remember <note>` or `/remember --global <note>`.\n".to_string()
+                } else {
+                    format!("{body}\n")
+                };
+                emit_text(&cfg.events_tx, &cfg.session_id, &msg).await;
+                return;
+            }
             "/help" => {
+                let custom = discover_slash_commands(guard.root());
+                let custom_line = if custom.is_empty() {
+                    String::new()
+                } else {
+                    let names: Vec<String> =
+                        custom.iter().map(|c| format!("/{}", c.name)).collect();
+                    format!("Custom commands: {}\n", names.join(" "))
+                };
                 emit_text(
                     &cfg.events_tx,
                     &cfg.session_id,
-                    "Commands: /build /plan /review /compact /undo /clear /model <id> /help\n",
+                    &format!(
+                        "Commands: /build /plan /review /compact /undo /clear /model <id> /remember [--global] <note> /memory /help\n{custom_line}"
+                    ),
                 )
                 .await;
                 return;
@@ -483,8 +562,66 @@ async fn run_user_input(
                         .await;
                         return;
                     }
+                } else if let Some(rest) = trimmed.strip_prefix("/remember ") {
+                    let rest = rest.trim();
+                    let (is_global, note) = if let Some(g) = rest.strip_prefix("--global ") {
+                        (true, g.trim())
+                    } else {
+                        (false, rest)
+                    };
+                    let res = if is_global {
+                        append_global_memory(note).map(|()| "Saved to global memory.\n")
+                    } else {
+                        append_project_memory(guard.root(), note)
+                            .map(|()| "Saved to project memory.\n")
+                    };
+                    match res {
+                        Ok(ok_msg) => emit_text(&cfg.events_tx, &cfg.session_id, ok_msg).await,
+                        Err(e) => {
+                            emit_text(
+                                &cfg.events_tx,
+                                &cfg.session_id,
+                                &format!("Memory error: {e}\n"),
+                            )
+                            .await
+                        }
+                    }
+                    return;
+                } else {
+                    let mut parts = trimmed[1..].splitn(2, char::is_whitespace);
+                    let cmd_name = parts.next().unwrap_or("").to_ascii_lowercase();
+                    let cmd_args = parts.next().unwrap_or("");
+                    if let Some(custom) = discover_slash_commands(guard.root())
+                        .into_iter()
+                        .find(|c| c.name == cmd_name)
+                    {
+                        effective_prompt = expand_custom_command(&custom, cmd_args);
+                    }
                 }
             }
+        }
+    }
+
+    if images.len() > MAX_IMAGES_PER_PROMPT {
+        let _ = cfg
+            .events_tx
+            .send(DaemonEvent::Error {
+                session_id: Some(cfg.session_id.clone()),
+                message: format!("Too many images (max {MAX_IMAGES_PER_PROMPT} per prompt)."),
+            })
+            .await;
+        return;
+    }
+    for img in &images {
+        if let Err(e) = validate_image_attachment(img) {
+            let _ = cfg
+                .events_tx
+                .send(DaemonEvent::Error {
+                    session_id: Some(cfg.session_id.clone()),
+                    message: e,
+                })
+                .await;
+            return;
         }
     }
 
@@ -522,9 +659,20 @@ async fn run_user_input(
         }
     }
 
-    // Persist & append user prompt.
-    let user_msg = LlmMessage::user_text(trimmed);
-    persist_msg(&cfg.store, &cfg.session_id, "user", &user_msg.blocks, 0, 0);
+    // Persist & append user prompt (with optional Vision images).
+    let has_images = !images.is_empty();
+    let user_msg = if has_images {
+        LlmMessage::user_with_images(effective_prompt, images)
+    } else {
+        LlmMessage::user_text(&effective_prompt)
+    };
+    let persisted_user_id = {
+        let json = serde_json::to_string(&user_msg.blocks).unwrap_or_else(|_| "[]".into());
+        cfg.store
+            .append_message(&cfg.session_id, "user", &json, 0, 0, 0)
+            .ok()
+            .map(|m| m.id)
+    };
     history.push(user_msg);
 
     let mcp_specs = if *mode == AgentMode::Build {
@@ -534,8 +682,15 @@ async fn run_user_input(
     };
     let mut all_tools: Vec<ToolSpec> = builtin_tool_specs(true);
     all_tools.extend(mcp_specs.iter().cloned());
-    let system_prompt =
-        build_system_prompt(guard.root(), *mode, project_instructions, mcp_specs.len());
+    let memory_section =
+        format_memory_for_prompt(&load_global_memory(), &load_project_memory(guard.root()));
+    let system_prompt = build_system_prompt_with_memory(
+        guard.root(),
+        *mode,
+        project_instructions,
+        &memory_section,
+        mcp_specs.len(),
+    );
 
     let (total_in, total_out, total_cached) = totals;
     let mut final_status = SessionStatus::Completed;
@@ -637,6 +792,13 @@ async fn run_user_input(
         match stream_task.await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
+                // Roll back rejected multimodal user message so a bad image never poisons future turns.
+                if turn == 0 && has_images && assistant_text.is_empty() && tool_calls.is_empty() {
+                    history.pop();
+                    if let Some(ref mid) = persisted_user_id {
+                        let _ = cfg.store.delete_message(mid);
+                    }
+                }
                 let _ = cfg
                     .events_tx
                     .send(DaemonEvent::Error {

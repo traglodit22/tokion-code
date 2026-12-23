@@ -1,4 +1,4 @@
-import type { ChatEntry, DaemonEvent, SessionMessage } from "../types";
+import type { ChatEntry, DaemonEvent, ImageAttachment, SessionMessage } from "../types";
 
 let seq = 1;
 function nextId(prefix: string): string {
@@ -108,6 +108,8 @@ interface RawBlock {
   type?: string;
   text?: string;
   thinking?: string;
+  media_type?: string;
+  data_base64?: string;
   id?: string;
   name?: string;
   input?: unknown;
@@ -133,7 +135,22 @@ export function hydrateMessagesToChat(messages: SessionMessage[]): ChatEntry[] {
         .filter((b) => b.type === "text" && typeof b.text === "string")
         .map((b) => b.text ?? "")
         .join("\n");
-      if (text) entries.push({ kind: "user", id: m.id, text });
+      const images: ImageAttachment[] = blocks
+        .filter(
+          (b): b is RawBlock & { media_type: string; data_base64: string } =>
+            b.type === "image" &&
+            typeof b.media_type === "string" &&
+            typeof b.data_base64 === "string"
+        )
+        .map((b) => ({ media_type: b.media_type, data_base64: b.data_base64 }));
+      if (text || images.length > 0) {
+        entries.push({
+          kind: "user",
+          id: m.id,
+          text,
+          images: images.length > 0 ? images : undefined,
+        });
+      }
     } else if (m.role === "assistant") {
       const text = blocks
         .filter((b) => b.type === "text" && typeof b.text === "string")

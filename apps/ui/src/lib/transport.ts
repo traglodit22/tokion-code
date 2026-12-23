@@ -10,10 +10,13 @@ import type {
   ConnectionTestResult,
   DaemonEvent,
   DiffResult,
+  ImageAttachment,
+  MemoryBundle,
   ModelInfo,
   SaveConfigInput,
   SessionMessage,
   SessionSummary,
+  SlashCommandInfo,
   TestConnectionInput,
   TodoItem,
   UiDensity,
@@ -39,13 +42,17 @@ export interface TokionTransport {
   getMessages(sessionId: string): Promise<SessionMessage[]>;
   getCheckpoints(sessionId: string): Promise<CheckpointInfo[]>;
   getTodos(sessionId: string): Promise<TodoItem[]>;
-  sendPrompt(sessionId: string, text: string): Promise<void>;
+  sendPrompt(sessionId: string, text: string, images?: ImageAttachment[]): Promise<void>;
   cancelSession(sessionId: string): Promise<void>;
   setMode(sessionId: string, mode: AgentMode): Promise<void>;
   undoCheckpoint(sessionId: string, checkpointId: string): Promise<void>;
   compactSession(sessionId: string): Promise<void>;
   listWorkspaceDir(workspace: string, relPath: string): Promise<WorkspaceEntry[]>;
   readWorkspaceFile(workspace: string, relPath: string): Promise<WorkspaceFileContent>;
+  searchWorkspaceFiles(workspace: string, query: string): Promise<string[]>;
+  listSlashCommands(workspace?: string): Promise<SlashCommandInfo[]>;
+  getMemory(workspace?: string): Promise<MemoryBundle>;
+  saveMemory(scope: "global" | "project", workspace: string | null, content: string): Promise<MemoryBundle>;
   getWorkspaceContext(workspace: string): Promise<WorkspaceContextInfo>;
   getDiff(workspace: string): Promise<DiffResult>;
   checkReleaseUpdate(): Promise<UpdateCheckResult>;
@@ -97,8 +104,12 @@ class TauriTransport implements TokionTransport {
   getTodos(sessionId: string): Promise<TodoItem[]> {
     return invoke("get_session_todos", { sessionId });
   }
-  sendPrompt(sessionId: string, text: string): Promise<void> {
-    return invoke("send_prompt", { sessionId, text });
+  sendPrompt(sessionId: string, text: string, images?: ImageAttachment[]): Promise<void> {
+    return invoke("send_prompt", {
+      sessionId,
+      text,
+      images: images && images.length > 0 ? images : null,
+    });
   }
   cancelSession(sessionId: string): Promise<void> {
     return invoke("cancel_session", { sessionId });
@@ -117,6 +128,22 @@ class TauriTransport implements TokionTransport {
   }
   readWorkspaceFile(workspace: string, relPath: string): Promise<WorkspaceFileContent> {
     return invoke("read_workspace_file", { workspace, relPath });
+  }
+  searchWorkspaceFiles(workspace: string, query: string): Promise<string[]> {
+    return invoke("search_workspace_files", { workspace, query, limit: 24 });
+  }
+  listSlashCommands(workspace?: string): Promise<SlashCommandInfo[]> {
+    return invoke("list_slash_commands", { workspace: workspace || null });
+  }
+  getMemory(workspace?: string): Promise<MemoryBundle> {
+    return invoke("get_memory", { workspace: workspace || null });
+  }
+  saveMemory(
+    scope: "global" | "project",
+    workspace: string | null,
+    content: string
+  ): Promise<MemoryBundle> {
+    return invoke("save_memory", { scope, workspace, content });
   }
   getWorkspaceContext(workspace: string): Promise<WorkspaceContextInfo> {
     return invoke("get_workspace_context", { workspace });
@@ -303,7 +330,7 @@ class WebDaemonTransport implements TokionTransport {
     return [];
   }
 
-  async sendPrompt(sessionId: string, text: string): Promise<void> {
+  async sendPrompt(sessionId: string, text: string, _images?: ImageAttachment[]): Promise<void> {
     await this.req(`/api/sessions/${encodeURIComponent(sessionId)}/prompt`, {
       method: "POST",
       body: JSON.stringify({ text }),
@@ -342,6 +369,32 @@ class WebDaemonTransport implements TokionTransport {
 
   async readWorkspaceFile(): Promise<WorkspaceFileContent> {
     throw new Error("File viewer is available in Desktop mode.");
+  }
+
+  async searchWorkspaceFiles(): Promise<string[]> {
+    return [];
+  }
+
+  async listSlashCommands(): Promise<SlashCommandInfo[]> {
+    return [
+      { name: "build", description: "Switch to BUILD mode", scope: "builtin" },
+      { name: "plan", description: "Switch to PLAN mode", scope: "builtin" },
+      { name: "review", description: "Switch to REVIEW mode", scope: "builtin" },
+      { name: "compact", description: "Compact history", scope: "builtin" },
+      { name: "undo", description: "Restore latest checkpoint", scope: "builtin" },
+      { name: "clear", description: "Clear session history", scope: "builtin" },
+      { name: "remember", description: "Save note to memory", scope: "builtin" },
+      { name: "memory", description: "Show persistent memory", scope: "builtin" },
+      { name: "help", description: "Show commands", scope: "builtin" },
+    ];
+  }
+
+  async getMemory(): Promise<MemoryBundle> {
+    return { global_memory: "", project_memory: "", global_bytes: 0, project_bytes: 0 };
+  }
+
+  async saveMemory(): Promise<MemoryBundle> {
+    throw new Error("Memory editor is available in Desktop mode.");
   }
 
   async getWorkspaceContext(): Promise<WorkspaceContextInfo> {

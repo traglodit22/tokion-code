@@ -14,9 +14,28 @@ export type ProviderPreset = "apirf" | "tokion" | "custom";
 export type UiLanguage = "en" | "ru";
 export type UiTheme = "obsidian" | "midnight" | "light";
 export type UiDensity = "comfortable" | "compact";
-export type SettingsTab = "general" | "provider" | "agent" | "updates";
+export type SettingsTab = "general" | "provider" | "agent" | "memory" | "updates";
 export type CenterView = "chat" | "file" | "diff";
 export type SidebarTab = "sessions" | "explorer";
+
+export interface ImageAttachment {
+  media_type: string;
+  data_base64: string;
+  name?: string;
+}
+
+export interface SlashCommandInfo {
+  name: string;
+  description: string;
+  scope: "builtin" | "project" | "global" | string;
+}
+
+export interface MemoryBundle {
+  global_memory: string;
+  project_memory: string;
+  global_bytes: number;
+  project_bytes: number;
+}
 
 export interface ApprovalRequest {
   id: string;
@@ -213,7 +232,7 @@ export type DaemonEvent =
   | { type: "error"; session_id: string | null; message: string };
 
 export type ChatEntry =
-  | { kind: "user"; id: string; text: string }
+  | { kind: "user"; id: string; text: string; images?: ImageAttachment[] }
   | { kind: "assistant"; id: string; text: string; thinking: string }
   | {
       kind: "tool";

@@ -29,10 +29,22 @@ pub fn build_openai_payload(
             }
             LlmRole::User => {
                 let mut text_parts = Vec::new();
+                let mut image_parts = Vec::new();
                 let mut tool_results = Vec::new();
                 for b in &m.blocks {
                     match b {
                         ContentBlock::Text { text } => text_parts.push(text.as_str()),
+                        ContentBlock::Image {
+                            media_type,
+                            data_base64,
+                        } => {
+                            image_parts.push(json!({
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": format!("data:{media_type};base64,{data_base64}")
+                                }
+                            }));
+                        }
                         ContentBlock::ToolResult {
                             tool_use_id,
                             content,
@@ -50,7 +62,14 @@ pub fn build_openai_payload(
                 for tr in tool_results {
                     oai_msgs.push(tr);
                 }
-                if !text_parts.is_empty() {
+                if !image_parts.is_empty() {
+                    let mut content = Vec::with_capacity(image_parts.len() + 1);
+                    if !text_parts.is_empty() {
+                        content.push(json!({ "type": "text", "text": text_parts.join("\n") }));
+                    }
+                    content.extend(image_parts);
+                    oai_msgs.push(json!({ "role": "user", "content": content }));
+                } else if !text_parts.is_empty() {
                     oai_msgs.push(json!({ "role": "user", "content": text_parts.join("\n") }));
                 }
             }
@@ -86,7 +105,9 @@ pub fn build_openai_payload(
                                 }
                             }));
                         }
-                        ContentBlock::Thinking { .. } | ContentBlock::ToolResult { .. } => {}
+                        ContentBlock::Thinking { .. }
+                        | ContentBlock::ToolResult { .. }
+                        | ContentBlock::Image { .. } => {}
                     }
                 }
                 let mut obj = json!({
@@ -425,5 +446,34 @@ mod tests {
         )
         .await;
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn builds_multimodal_openai_image_url_payload() {
+        let cfg = ProviderConfig {
+            openai_base_url: "https://apirf.ru/v1".into(),
+            anthropic_base_url: String::new(),
+            api_key: "sk-test".into(),
+            model: "gpt-6.2-astra".into(),
+            max_tokens: 1024,
+            thinking_budget: None,
+        };
+        let msg = LlmMessage::user_with_images(
+            "What is in this screenshot?".into(),
+            vec![super::super::types::ImageAttachment {
+                media_type: "image/png".into(),
+                data_base64: "iVBORw0KGgo=".into(),
+                name: Some("screen.png".into()),
+            }],
+        );
+        let payload = build_openai_payload(&cfg, "sys", &[msg], &[]);
+        let content = payload["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[0]["type"], "text");
+        assert_eq!(content[1]["type"], "image_url");
+        assert_eq!(
+            content[1]["image_url"]["url"],
+            "data:image/png;base64,iVBORw0KGgo="
+        );
     }
 }

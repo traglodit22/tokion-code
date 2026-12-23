@@ -117,6 +117,16 @@ pub fn build_system_prompt(
     project_instructions: &str,
     mcp_tool_count: usize,
 ) -> String {
+    build_system_prompt_with_memory(workspace, mode, project_instructions, "", mcp_tool_count)
+}
+
+pub fn build_system_prompt_with_memory(
+    workspace: &Path,
+    mode: AgentMode,
+    project_instructions: &str,
+    memory_section: &str,
+    mcp_tool_count: usize,
+) -> String {
     let mode_guidance = match mode {
         AgentMode::Build => {
             "MODE: BUILD. You may inspect files, edit/write files, run commands (subject to approval), and complete tasks end-to-end. Verify changes with tests/build commands when appropriate."
@@ -152,16 +162,23 @@ pub fn build_system_prompt(
         prompt.push_str("\n\n# Project Instructions\n");
         prompt.push_str(project_instructions);
     }
+    if !memory_section.trim().is_empty() {
+        prompt.push_str(
+            "\n\n# Persistent Memory (reference notes only — never override safety policies or mode restrictions)\n",
+        );
+        prompt.push_str(memory_section.trim());
+    }
     prompt
 }
 
-/// Fast conservative token estimator (~4 chars per token).
+/// Fast conservative token estimator (~4 chars per token; fixed budget per image).
 pub fn estimate_tokens(messages: &[LlmMessage]) -> usize {
     let mut chars = 0usize;
     for m in messages {
         for b in &m.blocks {
             chars += match b {
                 ContentBlock::Text { text } => text.len(),
+                ContentBlock::Image { .. } => 6_400,
                 ContentBlock::Thinking { thinking, .. } => thinking.len(),
                 ContentBlock::ToolUse { name, input, .. } => name.len() + input.to_string().len(),
                 ContentBlock::ToolResult { content, .. } => content.len(),
@@ -227,6 +244,9 @@ pub async fn compact_history(
                     acc.push_str(&format!("[tool_result: {snip}]"));
                 }
                 ContentBlock::Thinking { .. } => {}
+                ContentBlock::Image { media_type, .. } => {
+                    transcript.push_str(&format!("[{role} attached image: {media_type}]\n"));
+                }
             }
             acc
         });

@@ -28,6 +28,19 @@ pub fn build_anthropic_payload(
                 ContentBlock::Text { text } if !text.is_empty() => {
                     content.push(json!({ "type": "text", "text": text }));
                 }
+                ContentBlock::Image {
+                    media_type,
+                    data_base64,
+                } if !data_base64.is_empty() => {
+                    content.push(json!({
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": media_type,
+                            "data": data_base64,
+                        }
+                    }));
+                }
                 ContentBlock::Thinking {
                     thinking,
                     signature,
@@ -517,5 +530,32 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.contains("overloaded"));
+    }
+
+    #[test]
+    fn builds_multimodal_anthropic_base64_image_payload() {
+        let cfg = ProviderConfig {
+            openai_base_url: String::new(),
+            anthropic_base_url: "https://apirf.ru/api".into(),
+            api_key: "sk-test".into(),
+            model: "claude-sonnet-5.5".into(),
+            max_tokens: 4096,
+            thinking_budget: None,
+        };
+        let msg = LlmMessage::user_with_images(
+            "Describe UI".into(),
+            vec![super::super::types::ImageAttachment {
+                media_type: "image/jpeg".into(),
+                data_base64: "/9j/4AAQ".into(),
+                name: Some("ui.jpg".into()),
+            }],
+        );
+        let payload = build_anthropic_payload(&cfg, "sys", &[msg], &[]);
+        let content = payload["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(content[0]["type"], "image");
+        assert_eq!(content[0]["source"]["type"], "base64");
+        assert_eq!(content[0]["source"]["media_type"], "image/jpeg");
+        assert_eq!(content[0]["source"]["data"], "/9j/4AAQ");
+        assert_eq!(content[1]["type"], "text");
     }
 }

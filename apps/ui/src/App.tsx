@@ -31,12 +31,14 @@ import type {
   ChatEntry,
   CheckpointInfo,
   DiffResult,
+  ImageAttachment,
   ModelInfo,
   SaveConfigInput,
   SessionStatus,
   SessionSummary,
   SettingsTab,
   SidebarTab,
+  SlashCommandInfo,
   TodoItem,
   UpdateCheckResult,
   WorkspaceContextInfo,
@@ -107,6 +109,8 @@ export function App() {
   const [view, setView] = useState<CenterView>("chat");
   const [diff, setDiff] = useState<DiffResult>({ status: "", diff: "" });
   const [openFile, setOpenFile] = useState<WorkspaceFileContent | null>(null);
+  const [highlightLine, setHighlightLine] = useState<number | null>(null);
+  const [slashCommands, setSlashCommands] = useState<SlashCommandInfo[]>([]);
   const [pendingMention, setPendingMention] = useState<string | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [sidebarTab, setSidebarTab] = useState<SidebarTab>("sessions");
@@ -117,6 +121,7 @@ export function App() {
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([]);
   const [draftsByKey, setDraftsByKey] = useState<Record<string, string>>({});
+  const [imagesByKey, setImagesByKey] = useState<Record<string, ImageAttachment[]>>({});
 
   const activeIdRef = useRef<string | null>(null);
   const workspaceRef = useRef("");
@@ -132,6 +137,21 @@ export function App() {
   const changedFiles = useMemo(() => parseStatusLines(diff.status), [diff.status]);
   const draftKey = activeSessionId || workspace || "none";
   const currentDraft = draftsByKey[draftKey] ?? "";
+  const currentImages = imagesByKey[draftKey] ?? [];
+
+  const handleGetMemory = useCallback(
+    () => transport.getMemory(workspace || undefined),
+    [transport, workspace]
+  );
+  const handleSaveMemory = useCallback(
+    (scope: "global" | "project", content: string) =>
+      transport.saveMemory(scope, scope === "project" ? workspace : null, content),
+    [transport, workspace]
+  );
+  const handleSearchFiles = useCallback(
+    (q: string) => transport.searchWorkspaceFiles(workspace, q),
+    [transport, workspace]
+  );
 
   // Apply theme, density, language, and font size to document root for global CSS tokens.
   useEffect(() => {
@@ -155,13 +175,15 @@ export function App() {
         setDiff({ status: "", diff: "" });
         return;
       }
-      const [ctx, d] = await Promise.all([
+      const [ctx, d, cmds] = await Promise.all([
         transport.getWorkspaceContext(ws).catch(() => EMPTY_CONTEXT),
         transport.getDiff(ws).catch(() => ({ status: "", diff: "" })),
+        transport.listSlashCommands(ws).catch(() => []),
       ]);
       if (metaGenRef.current !== mgen || workspaceRef.current !== ws) return;
       setContext(ctx);
       setDiff(d);
+      setSlashCommands(cmds);
     },
     [transport]
   );
@@ -443,7 +465,7 @@ export function App() {
     }
   };
 
-  const handleOpenFile = async (relPath: string) => {
+  const handleOpenFile = async (relPath: string, line?: number) => {
     if (!workspace) return;
     const requestedWs = workspace;
     const fgen = (fileGenRef.current += 1);
@@ -451,6 +473,7 @@ export function App() {
       const content = await transport.readWorkspaceFile(requestedWs, relPath);
       if (fileGenRef.current !== fgen || workspaceRef.current !== requestedWs) return;
       setOpenFile(content);
+      setHighlightLine(line ?? null);
       setView("file");
     } catch (e) {
       if (fileGenRef.current !== fgen) return;
@@ -466,10 +489,12 @@ export function App() {
     }
   };
 
-  const handleSend = async (text: string) => {
+  const handleSend = async (text: string, images: ImageAttachment[] = []) => {
     if (!workspace) return;
     const targetDraftKey = draftKey;
+    const tempEntryId = `u_${Date.now()}`;
     let sid = activeSessionId;
+    let addedTemp = false;
     try {
       if (!sid) {
         const created = await transport.createSession(workspace, mode, model);
@@ -478,19 +503,32 @@ export function App() {
         setSessions((prev) => [created, ...prev.filter((x) => x.id !== created.id)]);
       }
       if (!text.startsWith("/")) {
-        setEntries((prev) => [...prev, { kind: "user", id: `u_${Date.now()}`, text }]);
+        addedTemp = true;
+        setEntries((prev) => [
+          ...prev,
+          {
+            kind: "user",
+            id: tempEntryId,
+            text,
+            images: images.length > 0 ? images : undefined,
+          },
+        ]);
         setSessions((prev) =>
           prev.map((s) =>
             s.id === sid && s.title === "New session"
-              ? { ...s, title: text.slice(0, 48) }
+              ? { ...s, title: (text || "[Image]").slice(0, 48) }
               : s
           )
         );
       }
       setView("chat");
-      await transport.sendPrompt(sid, text);
+      await transport.sendPrompt(sid, text, images);
       setDraftsByKey((prev) => ({ ...prev, [targetDraftKey]: "" }));
+      setImagesByKey((prev) => ({ ...prev, [targetDraftKey]: [] }));
     } catch (e) {
+      if (addedTemp) {
+        setEntries((prev) => prev.filter((en) => en.id !== tempEntryId));
+      }
       setEntries((prev) => [
         ...prev,
         {
@@ -651,6 +689,20 @@ export function App() {
     ];
   }, [lang, config.provider, config.ui_theme, sessions, openSettings, handleNewSession, handlePickWorkspace]);
 
+  const handleCycleThinkingEffort = () => {
+    const order: (number | null)[] = [null, 2048, 8192, 16384];
+    const curIdx = order.indexOf(config.thinking_budget);
+    const next = order[(curIdx + 1) % order.length];
+    void handleSaveConfig({
+      provider: config.provider,
+      thinking_budget: next,
+      clear_thinking_budget: next === null,
+    });
+  };
+
+  const activeContextWindow =
+    models.find((m) => m.id === model)?.context_window ?? 128_000;
+
   const currentApproval = settingsOpen ? null : approvals[0] ?? null;
   const approvalSessionLabel = currentApproval
     ? (() => {
@@ -749,13 +801,24 @@ export function App() {
                 hasApiKey={config.has_api_key}
                 workspace={workspace}
                 thinkingBudget={config.thinking_budget}
+                inputTokens={tokens.in}
+                contextWindow={activeContextWindow}
+                supportsVision={transport.kind === "tauri"}
+                slashCommands={slashCommands}
                 pendingMention={pendingMention}
-                onConsumeMention={() => setPendingMention(null)}
                 draft={currentDraft}
+                images={currentImages}
                 onChangeDraft={(txt) =>
                   setDraftsByKey((prev) => ({ ...prev, [draftKey]: txt }))
                 }
-                onSend={(text) => void handleSend(text)}
+                onChangeImages={(imgs) =>
+                  setImagesByKey((prev) => ({ ...prev, [draftKey]: imgs }))
+                }
+                onConsumeMention={() => setPendingMention(null)}
+                onSearchFiles={handleSearchFiles}
+                onOpenFileAtLine={(rel, ln) => void handleOpenFile(rel, ln)}
+                onCycleThinkingEffort={handleCycleThinkingEffort}
+                onSend={(text, imgs) => void handleSend(text, imgs)}
                 onCancel={() => void handleCancel()}
                 onOpenSettings={() => openSettings("provider")}
                 onPickWorkspace={() => void handlePickWorkspace()}
@@ -765,6 +828,7 @@ export function App() {
               <FileViewerPane
                 lang={lang}
                 file={openFile}
+                highlightLine={highlightLine}
                 onMention={(rel) => {
                   setPendingMention(rel);
                   setView("chat");
@@ -789,6 +853,7 @@ export function App() {
               void handleRefreshDiff();
             }}
             onOpenFile={(rel) => void handleOpenFile(rel)}
+            onOpenMemory={() => openSettings("memory")}
           />
         </div>
       </div>
@@ -806,11 +871,14 @@ export function App() {
         <SettingsModal
           config={config}
           models={models}
+          workspace={workspace}
           initialTab={settingsTab}
           transportKind={transport.kind}
           updateInfo={updateInfo}
           onSave={handleSaveConfig}
           onTestConnection={(inp) => transport.testConnection(inp)}
+          onGetMemory={handleGetMemory}
+          onSaveMemory={handleSaveMemory}
           onCheckUpdates={async () => {
             const res = await transport.checkReleaseUpdate();
             setUpdateInfo(res);

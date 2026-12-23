@@ -4234,7 +4234,7 @@ dependencies = [
 
 [[package]]
 name = "tokion-code-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "chrono",
  "futures-util",
@@ -4256,10 +4256,11 @@ dependencies = [
 
 [[package]]
 name = "tokion-code-desktop"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "chrono",
  "hex",
+ "ignore",
  "rand 0.8.8",
  "reqwest 0.12.28",
  "serde",
@@ -4281,7 +4282,7 @@ dependencies = [
 
 [[package]]
 name = "tokion-code-protocol"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
