@@ -7,6 +7,7 @@ import {
   Menu,
   MessageSquare,
   PanelRight,
+  TerminalSquare,
   X,
 } from "lucide-react";
 import { t } from "../lib/i18n";
@@ -165,6 +166,15 @@ export function TopBar({
             <GitCompare size={13} />
             <span>{t(lang, "diff")}</span>
             {changedCount > 0 && <span className="count-badge">{changedCount}</span>}
+          </button>
+
+          <button
+            type="button"
+            className={`view-tab ${view === "terminal" ? "active" : ""}`}
+            onClick={() => onChangeView("terminal")}
+          >
+            <TerminalSquare size={13} />
+            <span>{t(lang, "terminal")}</span>
           </button>
         </div>
 

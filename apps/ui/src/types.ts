@@ -10,12 +10,20 @@ export type SessionStatus =
   | "failed"
   | "canceled";
 
-export type ProviderPreset = "apirf" | "tokion" | "custom";
+export type ProviderPreset = "apirf" | "tokion" | "ollama" | "lm_studio" | "custom";
 export type UiLanguage = "en" | "ru";
 export type UiTheme = "obsidian" | "midnight" | "light";
 export type UiDensity = "comfortable" | "compact";
-export type SettingsTab = "general" | "provider" | "agent" | "memory" | "updates";
-export type CenterView = "chat" | "file" | "diff";
+export type SettingsTab =
+  | "general"
+  | "provider"
+  | "agent"
+  | "mcp"
+  | "rules"
+  | "memory"
+  | "remote"
+  | "updates";
+export type CenterView = "chat" | "file" | "diff" | "terminal";
 export type SidebarTab = "sessions" | "explorer";
 
 export interface ImageAttachment {
@@ -109,10 +117,51 @@ export interface McpServerSummary {
   name: string;
   transport: string;
   enabled: boolean;
+  command: string | null;
+  args: string[];
   url_host: string | null;
   has_env: boolean;
+  env_keys: string[];
   has_headers: boolean;
+  header_keys: string[];
   args_count: number;
+}
+
+export interface UpsertMcpServerInput {
+  name: string;
+  transport: "stdio" | "http";
+  command?: string;
+  args: string[];
+  env: Record<string, string>;
+  url?: string;
+  headers: Record<string, string>;
+  enabled: boolean;
+}
+
+export interface CustomizationItem {
+  kind: "agents" | "rule" | "command" | string;
+  scope: "project" | "global" | string;
+  name: string;
+  rel_path: string;
+  bytes: number;
+}
+
+export interface CustomizationsBundle {
+  items: CustomizationItem[];
+}
+
+export interface TerminalChunkEvent {
+  run_id: string;
+  stream: "stdout" | "stderr" | string;
+  data: string;
+}
+
+export interface TerminalRunResult {
+  run_id: string;
+  exit_code: number | null;
+  timed_out: boolean;
+  canceled: boolean;
+  truncated: boolean;
 }
 
 export interface AppConfigPublic {

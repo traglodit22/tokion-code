@@ -1,4 +1,4 @@
-import { Command, FolderTree, GitCompare, MessageSquare, Settings } from "lucide-react";
+import { Command, FolderTree, GitCompare, MessageSquare, Settings, TerminalSquare } from "lucide-react";
 import { t } from "../lib/i18n";
 import type { CenterView, SidebarTab, UiLanguage } from "../types";
 
@@ -10,6 +10,7 @@ interface ActivityRailProps {
   hasUpdate: boolean;
   onSelectSidebarTab: (tab: SidebarTab) => void;
   onOpenDiff: () => void;
+  onOpenTerminal: () => void;
   onOpenPalette: () => void;
   onOpenSettings: () => void;
 }
@@ -22,6 +23,7 @@ export function ActivityRail({
   hasUpdate,
   onSelectSidebarTab,
   onOpenDiff,
+  onOpenTerminal,
   onOpenPalette,
   onOpenSettings,
 }: ActivityRailProps) {
@@ -54,6 +56,14 @@ export function ActivityRail({
           onClick={onOpenDiff}
         >
           <GitCompare size={18} />
+        </button>
+        <button
+          type="button"
+          className={`rail-btn ${view === "terminal" ? "active" : ""}`}
+          title={t(lang, "terminal")}
+          onClick={onOpenTerminal}
+        >
+          <TerminalSquare size={17} />
         </button>
       </div>
 

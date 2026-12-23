@@ -18,6 +18,7 @@ import { FileViewerPane } from "./components/FileViewerPane";
 import { InspectorPanel } from "./components/InspectorPanel";
 import { SettingsModal } from "./components/SettingsModal";
 import { Sidebar } from "./components/Sidebar";
+import { TerminalPane } from "./components/TerminalPane";
 import { TopBar } from "./components/TopBar";
 import { CommandPalette, type PaletteAction } from "./components/ui/CommandPalette";
 import { t } from "./lib/i18n";
@@ -152,6 +153,19 @@ export function App() {
     (q: string) => transport.searchWorkspaceFiles(workspace, q),
     [transport, workspace]
   );
+  const handleListCustomizations = useCallback(
+    () => transport.listCustomizations(workspace || undefined),
+    [transport, workspace]
+  );
+  const handleReadCustomization = useCallback(
+    (kind: string, scope: string, name: string) =>
+      transport.readCustomization(kind, scope, name, workspace || undefined),
+    [transport, workspace]
+  );
+  const handleSubscribeTerminal = useCallback(
+    (cb: Parameters<typeof transport.subscribeTerminal>[0]) => transport.subscribeTerminal(cb),
+    [transport]
+  );
 
   // Apply theme, density, language, and font size to document root for global CSS tokens.
   useEffect(() => {
@@ -186,6 +200,35 @@ export function App() {
       setSlashCommands(cmds);
     },
     [transport]
+  );
+
+  const handleSaveCustomization = useCallback(
+    async (kind: string, scope: string, name: string, content: string) => {
+      const res = await transport.saveCustomization(
+        kind,
+        scope,
+        name,
+        scope === "project" ? workspace : null,
+        content
+      );
+      if (workspace) void refreshWorkspaceMeta(workspace);
+      return res;
+    },
+    [transport, workspace, refreshWorkspaceMeta]
+  );
+
+  const handleDeleteCustomization = useCallback(
+    async (kind: string, scope: string, name: string) => {
+      const res = await transport.deleteCustomization(
+        kind,
+        scope,
+        name,
+        scope === "project" ? workspace : null
+      );
+      if (workspace) void refreshWorkspaceMeta(workspace);
+      return res;
+    },
+    [transport, workspace, refreshWorkspaceMeta]
   );
 
   const loadWorkspaceSessions = useCallback(
@@ -732,6 +775,7 @@ export function App() {
           setView("diff");
           void handleRefreshDiff();
         }}
+        onOpenTerminal={() => setView("terminal")}
         onOpenPalette={() => setPaletteOpen(true)}
         onOpenSettings={() => openSettings("general")}
       />
@@ -796,6 +840,7 @@ export function App() {
             {view === "chat" && (
               <ChatPane
                 lang={lang}
+                draftKey={draftKey}
                 entries={entries}
                 status={status}
                 hasApiKey={config.has_api_key}
@@ -838,6 +883,14 @@ export function App() {
             {view === "diff" && (
               <DiffPane lang={lang} diff={diff} onRefresh={() => void handleRefreshDiff()} />
             )}
+            <TerminalPane
+              hidden={view !== "terminal"}
+              lang={lang}
+              workspace={workspace}
+              onRunCommand={(ws, cmd, rid) => transport.runTerminalCommand(ws, cmd, rid)}
+              onCancelCommand={(rid) => transport.cancelTerminalCommand(rid)}
+              onSubscribe={handleSubscribeTerminal}
+            />
           </main>
 
           <InspectorPanel
@@ -879,6 +932,24 @@ export function App() {
           onTestConnection={(inp) => transport.testConnection(inp)}
           onGetMemory={handleGetMemory}
           onSaveMemory={handleSaveMemory}
+          onUpsertMcp={async (inp) => {
+            const updated = await transport.upsertMcpServer(inp);
+            setConfig(updated);
+            if (workspace) void refreshWorkspaceMeta(workspace);
+          }}
+          onToggleMcp={async (name, enabled) => {
+            const updated = await transport.toggleMcpServer(name, enabled);
+            setConfig(updated);
+          }}
+          onDeleteMcp={async (name) => {
+            const updated = await transport.deleteMcpServer(name);
+            setConfig(updated);
+            if (workspace) void refreshWorkspaceMeta(workspace);
+          }}
+          onListCustomizations={handleListCustomizations}
+          onReadCustomization={handleReadCustomization}
+          onSaveCustomization={handleSaveCustomization}
+          onDeleteCustomization={handleDeleteCustomization}
           onCheckUpdates={async () => {
             const res = await transport.checkReleaseUpdate();
             setUpdateInfo(res);

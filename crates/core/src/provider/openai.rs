@@ -177,12 +177,12 @@ pub async fn stream_chat(
     let mut resp_opt = None;
     let mut last_err = String::new();
     for attempt in 0..MAX_RETRY_ATTEMPTS {
-        let res = http
-            .post(&url)
-            .bearer_auth(cfg.api_key.trim())
-            .json(&payload)
-            .send()
-            .await;
+        let mut req = http.post(&url).json(&payload);
+        let key = cfg.api_key.trim();
+        if !key.is_empty() {
+            req = req.bearer_auth(key);
+        }
+        let res = req.send().await;
         match res {
             Ok(resp) if resp.status().is_success() => {
                 resp_opt = Some(resp);

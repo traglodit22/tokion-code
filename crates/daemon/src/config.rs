@@ -28,6 +28,8 @@ pub enum ProviderPreset {
     #[default]
     Apirf,
     Tokion,
+    Ollama,
+    LmStudio,
     Custom,
 }
 
@@ -36,6 +38,8 @@ impl ProviderPreset {
         match self {
             ProviderPreset::Apirf => "https://apirf.ru/v1",
             ProviderPreset::Tokion => "https://tokion.io/v1",
+            ProviderPreset::Ollama => "http://127.0.0.1:11434/v1",
+            ProviderPreset::LmStudio => "http://127.0.0.1:1234/v1",
             ProviderPreset::Custom => "",
         }
     }
@@ -44,21 +48,27 @@ impl ProviderPreset {
         match self {
             ProviderPreset::Apirf => "https://apirf.ru/api",
             ProviderPreset::Tokion => "https://tokion.io/api",
-            ProviderPreset::Custom => "",
+            ProviderPreset::Ollama | ProviderPreset::LmStudio | ProviderPreset::Custom => "",
         }
     }
 
     pub fn default_relay_url(&self) -> &'static str {
         match self {
             ProviderPreset::Apirf => "wss://apirf.ru/relay/ws",
-            ProviderPreset::Tokion | ProviderPreset::Custom => "wss://tokion.io/relay/ws",
+            ProviderPreset::Tokion
+            | ProviderPreset::Ollama
+            | ProviderPreset::LmStudio
+            | ProviderPreset::Custom => "wss://tokion.io/relay/ws",
         }
     }
 
     pub fn origin(&self) -> &'static str {
         match self {
             ProviderPreset::Apirf => "https://apirf.ru",
-            ProviderPreset::Tokion | ProviderPreset::Custom => "https://tokion.io",
+            ProviderPreset::Tokion
+            | ProviderPreset::Ollama
+            | ProviderPreset::LmStudio
+            | ProviderPreset::Custom => "https://tokion.io",
         }
     }
 }

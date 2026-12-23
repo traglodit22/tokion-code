@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   Brain,
   CheckCircle2,
@@ -6,10 +6,15 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
+  FileText,
   KeyRound,
+  Plus,
   RefreshCw,
+  Server,
   Shield,
   SlidersHorizontal,
+  Smartphone,
+  Trash2,
   X,
 } from "lucide-react";
 import { t } from "../lib/i18n";
@@ -17,6 +22,8 @@ import type {
   AppConfigPublic,
   ApprovalPolicy,
   ConnectionTestResult,
+  CustomizationItem,
+  CustomizationsBundle,
   MemoryBundle,
   ModelInfo,
   ProviderPreset,
@@ -27,6 +34,7 @@ import type {
   UiLanguage,
   UiTheme,
   UpdateCheckResult,
+  UpsertMcpServerInput,
 } from "../types";
 import { Dropdown } from "./ui/Dropdown";
 import { Toggle } from "./ui/Toggle";
@@ -42,9 +50,72 @@ interface SettingsModalProps {
   onTestConnection: (input: TestConnectionInput) => Promise<ConnectionTestResult>;
   onGetMemory: () => Promise<MemoryBundle>;
   onSaveMemory: (scope: "global" | "project", content: string) => Promise<MemoryBundle>;
+  onUpsertMcp: (input: UpsertMcpServerInput) => Promise<void>;
+  onToggleMcp: (name: string, enabled: boolean) => Promise<void>;
+  onDeleteMcp: (name: string) => Promise<void>;
+  onListCustomizations: () => Promise<CustomizationsBundle>;
+  onReadCustomization: (kind: string, scope: string, name: string) => Promise<string>;
+  onSaveCustomization: (kind: string, scope: string, name: string, content: string) => Promise<CustomizationsBundle>;
+  onDeleteCustomization: (kind: string, scope: string, name: string) => Promise<CustomizationsBundle>;
   onCheckUpdates: () => Promise<UpdateCheckResult>;
   onInstallSignedUpdate: (onProgress: (pct: number | null) => void) => Promise<boolean>;
   onClose: () => void;
+}
+
+function parseKvLines(raw: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const eq = trimmed.indexOf("=");
+    if (eq > 0) {
+      out[trimmed.slice(0, eq).trim()] = trimmed.slice(eq + 1).trim();
+    }
+  }
+  return out;
+}
+
+function parseShellArgs(raw: string): string[] {
+  const args: string[] = [];
+  let cur = "";
+  let quote: "'" | '"' | null = null;
+  let escape = false;
+  let started = false;
+  for (const ch of raw) {
+    if (escape) {
+      cur += ch;
+      escape = false;
+      started = true;
+      continue;
+    }
+    if (ch === "\\" && quote !== "'") {
+      escape = true;
+      started = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = null;
+      else cur += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      started = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (started) {
+        args.push(cur);
+        cur = "";
+        started = false;
+      }
+      continue;
+    }
+    cur += ch;
+    started = true;
+  }
+  if (started) args.push(cur);
+  return args;
 }
 
 export function SettingsModal({
@@ -58,6 +129,13 @@ export function SettingsModal({
   onTestConnection,
   onGetMemory,
   onSaveMemory,
+  onUpsertMcp,
+  onToggleMcp,
+  onDeleteMcp,
+  onListCustomizations,
+  onReadCustomization,
+  onSaveCustomization,
+  onDeleteCustomization,
   onCheckUpdates,
   onInstallSignedUpdate,
   onClose,
@@ -99,6 +177,173 @@ export function SettingsModal({
   const [memLoaded, setMemLoaded] = useState(false);
   const [memSavedScope, setMemSavedScope] = useState<string | null>(null);
   const [memErr, setMemErr] = useState("");
+
+  // MCP CRUD state
+  const [mcpName, setMcpName] = useState("");
+  const [mcpTransport, setMcpTransport] = useState<"stdio" | "http">("stdio");
+  const [mcpCmd, setMcpCmd] = useState("");
+  const [mcpArgs, setMcpArgs] = useState("");
+  const [mcpUrl, setMcpUrl] = useState("");
+  const [mcpEnv, setMcpEnv] = useState("");
+  const [mcpHeaders, setMcpHeaders] = useState("");
+  const [mcpErr, setMcpErr] = useState("");
+
+  // Rules & Custom Commands CRUD state
+  const [customItems, setCustomItems] = useState<CustomizationItem[]>([]);
+  const [selectedCustom, setSelectedCustom] = useState<CustomizationItem | null>(null);
+  const [customBody, setCustomBody] = useState("");
+  const [customErr, setCustomErr] = useState("");
+  const [customSaved, setCustomSaved] = useState(false);
+  const [customLoading, setCustomLoading] = useState(false);
+  const [customLoaded, setCustomLoaded] = useState(false);
+  const [newCustomName, setNewCustomName] = useState("");
+  const customReqRef = useRef(0);
+  const customSaveTimerRef = useRef<number | null>(null);
+
+  useEffect(
+    () => () => {
+      if (customSaveTimerRef.current !== null) {
+        window.clearTimeout(customSaveTimerRef.current);
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    if (tab !== "rules") return;
+    let alive = true;
+    setCustomErr("");
+    void onListCustomizations()
+      .then((res) => {
+        if (alive) setCustomItems(res.items);
+      })
+      .catch((e) => {
+        if (alive) setCustomErr(e instanceof Error ? e.message : String(e));
+      });
+    return () => {
+      alive = false;
+    };
+  }, [tab, workspace, onListCustomizations]);
+
+  const openCustomItem = async (item: CustomizationItem) => {
+    const reqId = (customReqRef.current += 1);
+    setSelectedCustom(item);
+    setCustomBody("");
+    setCustomErr("");
+    setCustomSaved(false);
+    setCustomLoading(true);
+    setCustomLoaded(false);
+    try {
+      const content = await onReadCustomization(item.kind, item.scope, item.name);
+      if (customReqRef.current !== reqId) return;
+      setCustomBody(content);
+      setCustomLoaded(true);
+    } catch (e) {
+      if (customReqRef.current !== reqId) return;
+      setCustomErr(e instanceof Error ? e.message : String(e));
+      setCustomLoaded(false);
+    } finally {
+      if (customReqRef.current === reqId) setCustomLoading(false);
+    }
+  };
+
+  const handleSaveCustom = async () => {
+    if (!selectedCustom || customLoading || !customLoaded) return;
+    setCustomErr("");
+    setCustomSaved(false);
+    try {
+      const res = await onSaveCustomization(
+        selectedCustom.kind,
+        selectedCustom.scope,
+        selectedCustom.name,
+        customBody
+      );
+      setCustomItems(res.items);
+      setCustomSaved(true);
+      if (customSaveTimerRef.current !== null) {
+        window.clearTimeout(customSaveTimerRef.current);
+      }
+      customSaveTimerRef.current = window.setTimeout(() => {
+        setCustomSaved(false);
+        customSaveTimerRef.current = null;
+      }, 1600);
+    } catch (e) {
+      setCustomErr(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const handleDeleteCustom = async (item: CustomizationItem) => {
+    setCustomErr("");
+    try {
+      const res = await onDeleteCustomization(item.kind, item.scope, item.name);
+      setCustomItems(res.items);
+      if (selectedCustom?.rel_path === item.rel_path) {
+        customReqRef.current += 1;
+        setSelectedCustom(null);
+        setCustomBody("");
+        setCustomLoaded(false);
+        setCustomLoading(false);
+      }
+    } catch (e) {
+      setCustomErr(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const handleCreateCustom = (kind: "rule" | "command") => {
+    const clean = newCustomName.trim();
+    if (!clean) return;
+    const scope = kind === "rule" ? "project" : workspace ? "project" : "global";
+    const existing = customItems.find(
+      (i) => i.kind === kind && i.scope === scope && i.name === clean
+    );
+    if (existing) {
+      setNewCustomName("");
+      void openCustomItem(existing);
+      return;
+    }
+    const rel_path =
+      kind === "rule"
+        ? `.tokion/rules/${clean}.md`
+        : scope === "project"
+        ? `.tokion/commands/${clean}.md`
+        : `~/.config/tokion-code/commands/${clean}.md`;
+    customReqRef.current += 1;
+    setCustomErr("");
+    setCustomSaved(false);
+    setCustomLoading(false);
+    setCustomLoaded(true);
+    setSelectedCustom({ kind, scope, name: clean, rel_path, bytes: 0 });
+    setCustomBody(
+      kind === "rule"
+        ? `# ${clean}\n- Guideline 1\n`
+        : `# ${clean}\nRun this workflow for $ARGUMENTS.\n`
+    );
+    setNewCustomName("");
+  };
+
+  const handleAddMcp = async () => {
+    setMcpErr("");
+    try {
+      await onUpsertMcp({
+        name: mcpName.trim(),
+        transport: mcpTransport,
+        command: mcpTransport === "stdio" ? mcpCmd.trim() : undefined,
+        args: mcpTransport === "stdio" ? parseShellArgs(mcpArgs) : [],
+        env: mcpTransport === "stdio" ? parseKvLines(mcpEnv) : {},
+        url: mcpTransport === "http" ? mcpUrl.trim() : undefined,
+        headers: mcpTransport === "http" ? parseKvLines(mcpHeaders) : {},
+        enabled: true,
+      });
+      setMcpName("");
+      setMcpCmd("");
+      setMcpArgs("");
+      setMcpUrl("");
+      setMcpEnv("");
+      setMcpHeaders("");
+    } catch (e) {
+      setMcpErr(e instanceof Error ? e.message : String(e));
+    }
+  };
 
   useEffect(() => {
     if (tab !== "memory") return;
@@ -240,9 +485,14 @@ export function SettingsModal({
     { id: "general", label: t(lang, "tab_general"), icon: <SlidersHorizontal size={15} /> },
     { id: "provider", label: t(lang, "tab_provider"), icon: <KeyRound size={15} /> },
     { id: "agent", label: t(lang, "tab_agent"), icon: <Shield size={15} /> },
+    { id: "mcp", label: t(lang, "tab_mcp"), icon: <Server size={15} /> },
+    { id: "rules", label: t(lang, "tab_rules"), icon: <FileText size={15} /> },
     { id: "memory", label: t(lang, "tab_memory"), icon: <Brain size={15} /> },
+    { id: "remote", label: t(lang, "tab_remote"), icon: <Smartphone size={15} /> },
     { id: "updates", label: t(lang, "tab_updates"), icon: <Download size={15} /> },
   ];
+
+  const isLocalProvider = provider === "ollama" || provider === "lm_studio";
 
   return (
     <div className="modal-backdrop" onMouseDown={onClose}>
@@ -385,12 +635,17 @@ export function SettingsModal({
                     options={[
                       { value: "apirf", label: t(lang, "provider_apirf"), badge: "RUB" },
                       { value: "tokion", label: t(lang, "provider_tokion"), badge: "USD" },
+                      { value: "ollama", label: t(lang, "provider_ollama"), badge: "LOCAL" },
+                      { value: "lm_studio", label: t(lang, "provider_lm_studio"), badge: "LOCAL" },
                       { value: "custom", label: t(lang, "provider_custom"), badge: "BYOK" },
                     ]}
                   />
                 </div>
 
-                <div className="field">
+                {isLocalProvider ? (
+                  <div className="banner-ok">{t(lang, "local_no_key")}</div>
+                ) : (
+                  <div className="field">
                   <label>
                     {t(lang, "api_key")}{" "}
                     <span className={config.has_api_key && !clearKey ? "txt-ok" : "txt-warn"}>
@@ -432,6 +687,7 @@ export function SettingsModal({
                     )}
                   </div>
                 </div>
+                )}
 
                 {provider === "custom" && (
                   <>
@@ -553,6 +809,277 @@ export function SettingsModal({
                       ))}
                     </div>
                   )}
+                </div>
+              </div>
+            )}
+
+            {tab === "mcp" && (
+              <div className="settings-stack">
+                {mcpErr && <div className="banner-err">{mcpErr}</div>}
+                {config.mcp_servers.length === 0 ? (
+                  <p className="field-hint">{t(lang, "mcp_empty")}</p>
+                ) : (
+                  <div className="settings-mcp-list">
+                    {config.mcp_servers.map((s) => (
+                      <div key={s.name} className="mcp-row-card">
+                        <div className="mcp-row-main">
+                          <div className="mcp-row-top">
+                            <strong className="mono">{s.name}</strong>
+                            <span className="dd-badge">{s.transport}</span>
+                            {s.env_keys?.map((k) => (
+                              <span key={k} className="dd-badge">{k}</span>
+                            ))}
+                            {s.header_keys?.map((k) => (
+                              <span key={k} className="dd-badge">{k}</span>
+                            ))}
+                          </div>
+                          <div className="dd-opt-desc">
+                            {s.transport === "stdio"
+                              ? `${s.command ?? ""} ${(s.args ?? []).join(" ")}`.trim()
+                              : s.url_host ?? ""}
+                          </div>
+                        </div>
+                        <div className="mcp-row-actions">
+                          <Toggle
+                            checked={s.enabled}
+                            onChange={(next) => {
+                              setMcpErr("");
+                              void onToggleMcp(s.name, next).catch((e) =>
+                                setMcpErr(e instanceof Error ? e.message : String(e))
+                              );
+                            }}
+                          />
+                          <button
+                            type="button"
+                            className="tiny-icon-btn danger"
+                            title={t(lang, "delete")}
+                            disabled={transportKind !== "tauri"}
+                            onClick={() => {
+                              setMcpErr("");
+                              void onDeleteMcp(s.name).catch((e) =>
+                                setMcpErr(e instanceof Error ? e.message : String(e))
+                              );
+                            }}
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div className="shortcuts-box">
+                  <div className="side-label">{t(lang, "mcp_add")}</div>
+                  <div className="field-row">
+                    <div className="field">
+                      <label>{t(lang, "mcp_name")}</label>
+                      <input
+                        value={mcpName}
+                        onChange={(e) => setMcpName(e.target.value)}
+                        placeholder="filesystem"
+                      />
+                    </div>
+                    <div className="field">
+                      <label>{t(lang, "mcp_transport")}</label>
+                      <Dropdown
+                        fullWidth
+                        value={mcpTransport}
+                        onChange={(v) => setMcpTransport(v as "stdio" | "http")}
+                        options={[
+                          { value: "stdio", label: "stdio (local command)" },
+                          { value: "http", label: "http (HTTPS / localhost)" },
+                        ]}
+                      />
+                    </div>
+                  </div>
+                  {mcpTransport === "stdio" ? (
+                    <div className="field-row">
+                      <div className="field">
+                        <label>{t(lang, "mcp_command")}</label>
+                        <input
+                          value={mcpCmd}
+                          onChange={(e) => setMcpCmd(e.target.value)}
+                          placeholder="npx"
+                        />
+                      </div>
+                      <div className="field">
+                        <label>{t(lang, "mcp_args")}</label>
+                        <input
+                          value={mcpArgs}
+                          onChange={(e) => setMcpArgs(e.target.value)}
+                          placeholder="-y @modelcontextprotocol/server-filesystem ."
+                        />
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="field">
+                      <label>{t(lang, "mcp_url")}</label>
+                      <input
+                        value={mcpUrl}
+                        onChange={(e) => setMcpUrl(e.target.value)}
+                        placeholder="https://mcp.example.com/sse"
+                      />
+                    </div>
+                  )}
+                  <div className="field">
+                    <label>{mcpTransport === "stdio" ? t(lang, "mcp_env") : "HTTP Headers (KEY=value)"}</label>
+                    <textarea
+                      className="memory-textarea mono"
+                      rows={2}
+                      value={mcpTransport === "stdio" ? mcpEnv : mcpHeaders}
+                      onChange={(e) =>
+                        mcpTransport === "stdio"
+                          ? setMcpEnv(e.target.value)
+                          : setMcpHeaders(e.target.value)
+                      }
+                      placeholder={
+                        mcpTransport === "stdio"
+                          ? "API_TOKEN=..."
+                          : "Authorization=Bearer ..."
+                      }
+                    />
+                  </div>
+                  <div className="mem-actions">
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={
+                        transportKind !== "tauri" ||
+                        !mcpName.trim() ||
+                        (mcpTransport === "stdio" ? !mcpCmd.trim() : !mcpUrl.trim())
+                      }
+                      onClick={() => void handleAddMcp()}
+                    >
+                      <Plus size={13} />
+                      {t(lang, "mcp_add")}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {tab === "rules" && (
+              <div className="rules-layout">
+                <div className="rules-list">
+                  <div className="rules-new-row">
+                    <input
+                      className="search-input"
+                      style={{ paddingLeft: 8 }}
+                      value={newCustomName}
+                      onChange={(e) => setNewCustomName(e.target.value)}
+                      placeholder="name"
+                    />
+                    <div className="rules-new-btns">
+                      <button
+                        type="button"
+                        className="btn-ghost"
+                        disabled={!workspace || !newCustomName.trim()}
+                        onClick={() => handleCreateCustom("rule")}
+                      >
+                        {t(lang, "rules_new_rule")}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-ghost"
+                        disabled={!newCustomName.trim()}
+                        onClick={() => handleCreateCustom("command")}
+                      >
+                        {t(lang, "rules_new_cmd")}
+                      </button>
+                    </div>
+                  </div>
+                  {customItems.map((item) => (
+                    <button
+                      key={`${item.scope}-${item.kind}-${item.name}`}
+                      type="button"
+                      className={`diff-file-btn ${selectedCustom?.rel_path === item.rel_path ? "active" : ""}`}
+                      onClick={() => void openCustomItem(item)}
+                    >
+                      <span className="dd-badge">{item.kind}</span>
+                      <span className="diff-file-name">{item.name}</span>
+                    </button>
+                  ))}
+                </div>
+                <div className="rules-editor">
+                  {customErr && <div className="banner-err">{customErr}</div>}
+                  {!selectedCustom ? (
+                    <p className="field-hint">{t(lang, "rules_select_hint")}</p>
+                  ) : (
+                    <>
+                      <div className="viewer-header" style={{ padding: "6px 0", background: "transparent" }}>
+                        <span className="mono">{selectedCustom.rel_path}</span>
+                        <div className="update-btns">
+                          {selectedCustom.kind !== "agents" && (
+                            <button
+                              type="button"
+                              className="btn-ghost"
+                              onClick={() => void handleDeleteCustom(selectedCustom)}
+                            >
+                              <Trash2 size={12} />
+                              {t(lang, "delete")}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="btn"
+                            disabled={transportKind !== "tauri" || customLoading || !customLoaded}
+                            onClick={() => void handleSaveCustom()}
+                          >
+                            {customSaved ? t(lang, "saved") : t(lang, "save")}
+                          </button>
+                        </div>
+                      </div>
+                      <textarea
+                        className="memory-textarea mono"
+                        style={{ flex: 1, minHeight: 280 }}
+                        disabled={customLoading || !customLoaded}
+                        value={customBody}
+                        onChange={(e) => setCustomBody(e.target.value)}
+                      />
+                    </>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {tab === "remote" && (
+              <div className="settings-stack">
+                <div className="shortcuts-box">
+                  <div className="side-label">{t(lang, "remote_title")}</div>
+                  <p className="field-hint">{t(lang, "remote_desc")}</p>
+                  <div className="field">
+                    <label>1. Start 24/7 daemon with zero-knowledge E2E relay</label>
+                    <div className="cli-box mono">tokion-code serve --workspace /path/to/repo</div>
+                  </div>
+                  <div className="field">
+                    <label>2. Pair phone (QR / 5-min one-time URI)</label>
+                    <div className="cli-box mono">tokion-code pair</div>
+                  </div>
+                  <div className="field">
+                    <label>3. Install background service (systemd / launchd)</label>
+                    <div className="cli-box mono">tokion-code install-service --write</div>
+                  </div>
+                  <div className="update-btns">
+                    <a
+                      href="https://apirf.ru/code/app"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="btn-ghost"
+                    >
+                      <ExternalLink size={13} />
+                      apirf.ru/code/app
+                    </a>
+                    <a
+                      href="https://tokion.io/code/app"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="btn-ghost"
+                    >
+                      <ExternalLink size={13} />
+                      tokion.io/code/app
+                    </a>
+                  </div>
                 </div>
               </div>
             )}

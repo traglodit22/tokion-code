@@ -26,6 +26,31 @@ pub fn retry_backoff(attempt: usize) -> Duration {
     Duration::from_millis(350 * (1u64 << attempt.min(4)))
 }
 
+pub fn is_loopback_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    matches!(parsed.scheme(), "http" | "https")
+        && matches!(
+            parsed.host_str().unwrap_or(""),
+            "127.0.0.1" | "localhost" | "::1" | "[::1]"
+        )
+}
+
+/// Shared HTTP client for loopback providers: disables redirects and proxies
+/// so a local endpoint cannot bounce prompts or credentials to external hosts.
+pub fn loopback_http_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .timeout(Duration::from_secs(180))
+            .build()
+            .expect("failed to build loopback HTTP client")
+    })
+}
+
 /// Streams one assistant turn into `tx` using the protocol selected by `choose_protocol`.
 pub async fn stream_completion(
     http: &reqwest::Client,
@@ -35,15 +60,22 @@ pub async fn stream_completion(
     tools: &[ToolSpec],
     tx: mpsc::Sender<StreamEvent>,
 ) -> Result<(), String> {
-    if cfg.api_key.trim().is_empty() {
+    let proto = choose_protocol(cfg);
+    let is_local_openai = proto == LlmProtocol::OpenAi && is_loopback_url(&cfg.openai_base_url);
+    if cfg.api_key.trim().is_empty() && !is_local_openai {
         return Err("API key is not configured. Run `tokion-code login` first.".into());
     }
-    match choose_protocol(cfg) {
+    let client = if is_local_openai {
+        loopback_http_client()
+    } else {
+        http
+    };
+    match proto {
         LlmProtocol::Anthropic => {
-            anthropic::stream_messages(http, cfg, system_prompt, messages, tools, tx).await
+            anthropic::stream_messages(client, cfg, system_prompt, messages, tools, tx).await
         }
         LlmProtocol::OpenAi => {
-            openai::stream_chat(http, cfg, system_prompt, messages, tools, tx).await
+            openai::stream_chat(client, cfg, system_prompt, messages, tools, tx).await
         }
     }
 }
@@ -72,15 +104,19 @@ pub async fn complete_text(
 /// Fetches available models from `{openai_base_url}/models`, falling back to built-in presets if offline.
 pub async fn fetch_models(http: &reqwest::Client, cfg: &ProviderConfig) -> Vec<ModelInfo> {
     let base = cfg.openai_base_url.trim_end_matches('/');
-    if !base.is_empty() && !cfg.api_key.trim().is_empty() {
+    let key = cfg.api_key.trim();
+    if !base.is_empty() && (!key.is_empty() || is_loopback_url(base)) {
         let url = format!("{base}/models");
-        if let Ok(resp) = http
-            .get(&url)
-            .bearer_auth(cfg.api_key.trim())
-            .timeout(Duration::from_secs(8))
-            .send()
-            .await
-        {
+        let client = if is_loopback_url(base) {
+            loopback_http_client()
+        } else {
+            http
+        };
+        let mut req = client.get(&url).timeout(Duration::from_secs(8));
+        if !key.is_empty() {
+            req = req.bearer_auth(key);
+        }
+        if let Ok(resp) = req.send().await {
             if resp.status().is_success() {
                 if let Ok(val) = resp.json::<serde_json::Value>().await {
                     if let Some(arr) = val.get("data").and_then(|v| v.as_array()) {

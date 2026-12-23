@@ -8,6 +8,7 @@ import type {
   ApprovalDecision,
   CheckpointInfo,
   ConnectionTestResult,
+  CustomizationsBundle,
   DaemonEvent,
   DiffResult,
   ImageAttachment,
@@ -17,12 +18,15 @@ import type {
   SessionMessage,
   SessionSummary,
   SlashCommandInfo,
+  TerminalChunkEvent,
+  TerminalRunResult,
   TestConnectionInput,
   TodoItem,
   UiDensity,
   UiLanguage,
   UiTheme,
   UpdateCheckResult,
+  UpsertMcpServerInput,
   WorkspaceContextInfo,
   WorkspaceEntry,
   WorkspaceFileContent,
@@ -53,6 +57,16 @@ export interface TokionTransport {
   listSlashCommands(workspace?: string): Promise<SlashCommandInfo[]>;
   getMemory(workspace?: string): Promise<MemoryBundle>;
   saveMemory(scope: "global" | "project", workspace: string | null, content: string): Promise<MemoryBundle>;
+  upsertMcpServer(input: UpsertMcpServerInput): Promise<AppConfigPublic>;
+  toggleMcpServer(name: string, enabled: boolean): Promise<AppConfigPublic>;
+  deleteMcpServer(name: string): Promise<AppConfigPublic>;
+  listCustomizations(workspace?: string): Promise<CustomizationsBundle>;
+  readCustomization(kind: string, scope: string, name: string, workspace?: string): Promise<string>;
+  saveCustomization(kind: string, scope: string, name: string, workspace: string | null, content: string): Promise<CustomizationsBundle>;
+  deleteCustomization(kind: string, scope: string, name: string, workspace: string | null): Promise<CustomizationsBundle>;
+  runTerminalCommand(workspace: string, command: string, runId?: string): Promise<TerminalRunResult>;
+  cancelTerminalCommand(runId: string): Promise<void>;
+  subscribeTerminal(cb: (ev: TerminalChunkEvent) => void): Promise<() => void>;
   getWorkspaceContext(workspace: string): Promise<WorkspaceContextInfo>;
   getDiff(workspace: string): Promise<DiffResult>;
   checkReleaseUpdate(): Promise<UpdateCheckResult>;
@@ -144,6 +158,59 @@ class TauriTransport implements TokionTransport {
     content: string
   ): Promise<MemoryBundle> {
     return invoke("save_memory", { scope, workspace, content });
+  }
+  upsertMcpServer(input: UpsertMcpServerInput): Promise<AppConfigPublic> {
+    return invoke("upsert_mcp_server", { input });
+  }
+  toggleMcpServer(name: string, enabled: boolean): Promise<AppConfigPublic> {
+    return invoke("toggle_mcp_server", { name, enabled });
+  }
+  deleteMcpServer(name: string): Promise<AppConfigPublic> {
+    return invoke("delete_mcp_server", { name });
+  }
+  listCustomizations(workspace?: string): Promise<CustomizationsBundle> {
+    return invoke("list_customizations", { workspace: workspace || null });
+  }
+  readCustomization(
+    kind: string,
+    scope: string,
+    name: string,
+    workspace?: string
+  ): Promise<string> {
+    return invoke("read_customization", { kind, scope, name, workspace: workspace || null });
+  }
+  saveCustomization(
+    kind: string,
+    scope: string,
+    name: string,
+    workspace: string | null,
+    content: string
+  ): Promise<CustomizationsBundle> {
+    return invoke("save_customization", { kind, scope, name, workspace, content });
+  }
+  deleteCustomization(
+    kind: string,
+    scope: string,
+    name: string,
+    workspace: string | null
+  ): Promise<CustomizationsBundle> {
+    return invoke("delete_customization", { kind, scope, name, workspace });
+  }
+  runTerminalCommand(
+    workspace: string,
+    command: string,
+    runId?: string
+  ): Promise<TerminalRunResult> {
+    return invoke("run_terminal_command", { workspace, command, runId: runId ?? null });
+  }
+  cancelTerminalCommand(runId: string): Promise<void> {
+    return invoke("cancel_terminal_command", { runId });
+  }
+  async subscribeTerminal(cb: (ev: TerminalChunkEvent) => void): Promise<() => void> {
+    const unlisten = await listen<TerminalChunkEvent>("tokion://term", (event) => {
+      cb(event.payload);
+    });
+    return unlisten;
   }
   getWorkspaceContext(workspace: string): Promise<WorkspaceContextInfo> {
     return invoke("get_workspace_context", { workspace });
@@ -395,6 +462,35 @@ class WebDaemonTransport implements TokionTransport {
 
   async saveMemory(): Promise<MemoryBundle> {
     throw new Error("Memory editor is available in Desktop mode.");
+  }
+
+  async upsertMcpServer(): Promise<AppConfigPublic> {
+    throw new Error("MCP editor is available in Desktop mode.");
+  }
+  async toggleMcpServer(): Promise<AppConfigPublic> {
+    throw new Error("MCP editor is available in Desktop mode.");
+  }
+  async deleteMcpServer(): Promise<AppConfigPublic> {
+    throw new Error("MCP editor is available in Desktop mode.");
+  }
+  async listCustomizations(): Promise<CustomizationsBundle> {
+    return { items: [] };
+  }
+  async readCustomization(): Promise<string> {
+    return "";
+  }
+  async saveCustomization(): Promise<CustomizationsBundle> {
+    throw new Error("Rules editor is available in Desktop mode.");
+  }
+  async deleteCustomization(): Promise<CustomizationsBundle> {
+    throw new Error("Rules editor is available in Desktop mode.");
+  }
+  async runTerminalCommand(): Promise<TerminalRunResult> {
+    throw new Error("Integrated terminal is available in Desktop mode.");
+  }
+  async cancelTerminalCommand(): Promise<void> {}
+  async subscribeTerminal(): Promise<() => void> {
+    return () => {};
   }
 
   async getWorkspaceContext(): Promise<WorkspaceContextInfo> {

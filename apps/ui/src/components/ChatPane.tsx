@@ -9,6 +9,8 @@ import {
   FolderOpen,
   ImagePlus,
   KeyRound,
+  Mic,
+  MicOff,
   Send,
   Sparkles,
   Square,
@@ -49,6 +51,7 @@ export function parseFileLineRef(raw: string): { path: string; line: number } | 
 
 interface ChatPaneProps {
   lang: UiLanguage;
+  draftKey: string;
   entries: ChatEntry[];
   status: SessionStatus;
   hasApiKey: boolean;
@@ -321,6 +324,7 @@ function fileToAttachment(file: File): Promise<ImageAttachment | null> {
 
 export function ChatPane({
   lang,
+  draftKey,
   entries,
   status,
   hasApiKey,
@@ -357,7 +361,115 @@ export function ChatPane({
   const [popoverDismissed, setPopoverDismissed] = useState(false);
 
   const [elapsedSec, setElapsedSec] = useState(0);
+  const [listening, setListening] = useState(false);
+  const [voiceErr, setVoiceErr] = useState("");
   const runStartRef = useRef<number | null>(null);
+  const recRef = useRef<{
+    stop: () => void;
+    abort?: () => void;
+    onresult: unknown;
+    onerror: unknown;
+    onend: unknown;
+  } | null>(null);
+  const voiceGenRef = useRef(0);
+  const draftRef = useRef(draft);
+  const draftKeyRef = useRef(draftKey);
+  draftRef.current = draft;
+  draftKeyRef.current = draftKey;
+
+  const speechCtor =
+    typeof window !== "undefined"
+      ? ((window as unknown as { SpeechRecognition?: unknown; webkitSpeechRecognition?: unknown })
+          .SpeechRecognition ||
+          (window as unknown as { webkitSpeechRecognition?: unknown }).webkitSpeechRecognition)
+      : undefined;
+
+  const stopVoice = (abortMode = false) => {
+    voiceGenRef.current += 1;
+    const cur = recRef.current;
+    recRef.current = null;
+    if (cur) {
+      cur.onresult = null;
+      cur.onerror = null;
+      cur.onend = null;
+      try {
+        if (abortMode && typeof cur.abort === "function") cur.abort();
+        else cur.stop();
+      } catch {
+        // Ignore already-stopped recognition instance.
+      }
+    }
+    setListening(false);
+  };
+
+  useEffect(() => {
+    stopVoice(true);
+    setVoiceErr("");
+  }, [draftKey]);
+
+  useEffect(() => () => stopVoice(true), []);
+
+  const toggleVoice = () => {
+    if (listening || recRef.current) {
+      stopVoice(false);
+      return;
+    }
+    if (!speechCtor) return;
+    setVoiceErr("");
+    const Ctor = speechCtor as new () => {
+      lang: string;
+      interimResults: boolean;
+      continuous: boolean;
+      onresult: ((e: { results: ArrayLike<{ 0: { transcript: string } }> }) => void) | null;
+      onerror: ((e: { error?: string }) => void) | null;
+      onend: (() => void) | null;
+      start: () => void;
+      stop: () => void;
+      abort?: () => void;
+    };
+    const rec = new Ctor();
+    const myGen = (voiceGenRef.current += 1);
+    const boundKey = draftKeyRef.current;
+    rec.lang = lang === "ru" ? "ru-RU" : "en-US";
+    rec.interimResults = false;
+    rec.continuous = false;
+    rec.onresult = (e) => {
+      if (voiceGenRef.current !== myGen || draftKeyRef.current !== boundKey) return;
+      const idx = e.results.length - 1;
+      const chunk = e.results[idx]?.[0]?.transcript?.trim();
+      if (chunk) {
+        const cur = draftRef.current;
+        onChangeDraft(`${cur}${cur && !cur.endsWith(" ") ? " " : ""}${chunk}`);
+      }
+    };
+    rec.onerror = (e) => {
+      if (voiceGenRef.current !== myGen) return;
+      if (e?.error === "not-allowed" || e?.error === "service-not-allowed") {
+        setVoiceErr(lang === "ru" ? "Нет доступа к микрофону" : "Microphone permission denied");
+      } else if (e?.error && e.error !== "aborted" && e.error !== "no-speech") {
+        setVoiceErr(e.error);
+      }
+      recRef.current = null;
+      setListening(false);
+    };
+    rec.onend = () => {
+      if (voiceGenRef.current !== myGen) return;
+      rec.onresult = null;
+      rec.onerror = null;
+      rec.onend = null;
+      recRef.current = null;
+      setListening(false);
+    };
+    recRef.current = rec;
+    try {
+      rec.start();
+      setListening(true);
+    } catch (e) {
+      recRef.current = null;
+      setListening(false);
+      setVoiceErr(e instanceof Error ? e.message : String(e));
+    }
+  };
 
   const running = status === "running" || status === "waiting_approval";
   const pct = Math.min(100, Math.round((inputTokens / Math.max(1000, contextWindow)) * 100));
@@ -798,6 +910,19 @@ export function ChatPane({
                 >
                   <ImagePlus size={15} />
                 </button>
+
+                {Boolean(speechCtor) && (
+                  <button
+                    type="button"
+                    className={`tiny-icon-btn ${listening ? "voice-active" : ""}`}
+                    title={voiceErr || (listening ? t(lang, "voice_stop") : t(lang, "voice_start"))}
+                    disabled={!workspace}
+                    onClick={toggleVoice}
+                  >
+                    {listening ? <MicOff size={15} /> : <Mic size={15} />}
+                  </button>
+                )}
+                {voiceErr && <span className="txt-err" style={{ fontSize: 11 }}>{voiceErr}</span>}
 
                 <button
                   type="button"

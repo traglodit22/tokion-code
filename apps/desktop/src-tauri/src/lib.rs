@@ -3,26 +3,31 @@
 pub mod config;
 
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
+use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, Mutex, RwLock};
+use tokio_util::sync::CancellationToken;
 use tokion_code_core::approval::ApprovalBroker;
 use tokion_code_core::detect_lsp_servers;
 use tokion_code_core::engine::{
     spawn_native_agent, NativeAgentConfig, NativeAgentControl, NativeAgentHandle,
 };
 use tokion_code_core::memory::{
-    discover_slash_commands, load_global_memory, load_project_memory, save_global_memory,
-    save_project_memory,
+    discover_slash_commands, global_commands_dir, load_global_memory, load_project_memory,
+    save_global_memory, save_project_memory,
 };
 use tokion_code_core::provider::{
-    fetch_models, validate_image_attachment, ImageAttachment, MAX_IMAGES_PER_PROMPT,
+    fetch_models, is_loopback_url, loopback_http_client, validate_image_attachment,
+    ImageAttachment, MAX_IMAGES_PER_PROMPT,
 };
 use tokion_code_core::storage::SessionStore;
 use tokion_code_protocol::{
@@ -32,8 +37,8 @@ use tokion_code_protocol::{
 use uuid::Uuid;
 
 use crate::config::{
-    default_config_path, default_db_path, AppConfigPublic, DesktopConfig, ProviderPreset,
-    SaveConfigInput,
+    default_config_path, default_db_path, validate_mcp_server_input, AppConfigPublic,
+    DesktopConfig, ProviderPreset, SaveConfigInput, UpsertMcpServerInput,
 };
 
 const MAX_DIFF_BYTES: usize = 64 * 1024;
@@ -134,6 +139,36 @@ pub struct MemoryBundle {
     pub project_bytes: usize,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct CustomizationItem {
+    pub kind: String,
+    pub scope: String,
+    pub name: String,
+    pub rel_path: String,
+    pub bytes: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CustomizationsBundle {
+    pub items: Vec<CustomizationItem>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TerminalChunkEvent {
+    pub run_id: String,
+    pub stream: String,
+    pub data: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TerminalRunResult {
+    pub run_id: String,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub canceled: bool,
+    pub truncated: bool,
+}
+
 #[derive(Deserialize)]
 struct GithubReleaseDto {
     tag_name: String,
@@ -151,6 +186,8 @@ pub struct DesktopState {
     allowed_workspaces: RwLock<HashSet<PathBuf>>,
     sessions: Mutex<HashMap<String, SessionSummary>>,
     handles: Mutex<HashMap<String, NativeAgentHandle>>,
+    term_cancels: Mutex<HashMap<String, CancellationToken>>,
+    config_epoch: AtomicU64,
     resume_lock: Mutex<()>,
     http: reqwest::Client,
     events_tx: mpsc::Sender<DaemonEvent>,
@@ -256,6 +293,8 @@ impl DesktopState {
             allowed_workspaces: RwLock::new(allowed_workspaces),
             sessions: Mutex::new(initial_sessions),
             handles: Mutex::new(HashMap::new()),
+            term_cancels: Mutex::new(HashMap::new()),
+            config_epoch: AtomicU64::new(0),
             resume_lock: Mutex::new(()),
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(10))
@@ -300,6 +339,7 @@ impl DesktopState {
             .ok_or_else(|| "session not found".to_string())?;
         let canon_ws = std::fs::canonicalize(&summary.workspace)
             .map_err(|e| format!("workspace inaccessible: {e}"))?;
+        let epoch = self.config_epoch.load(Ordering::Acquire);
         let cfg = self.config.read().await.clone();
         let handle = spawn_native_agent(NativeAgentConfig {
             session_id: summary.id.clone(),
@@ -314,7 +354,12 @@ impl DesktopState {
             initial_prompt: None,
             events_tx: self.events_tx.clone(),
         })?;
-        self.handles.lock().await.insert(summary.id, handle.clone());
+        let mut handles = self.handles.lock().await;
+        if self.config_epoch.load(Ordering::Acquire) != epoch {
+            let _ = handle.try_send(NativeAgentControl::Cancel);
+            return Err("Configuration changed while starting session; please retry".into());
+        }
+        handles.insert(summary.id, handle.clone());
         Ok(handle)
     }
 }
@@ -611,8 +656,7 @@ async fn test_provider_connection(
             });
         }
     };
-    let host = parsed_url.host_str().unwrap_or("");
-    let is_loopback = matches!(host, "127.0.0.1" | "localhost" | "::1");
+    let is_loopback = is_loopback_url(&openai_base);
     if parsed_url.scheme() != "https" && !is_loopback {
         return Ok(ConnectionTestResult {
             ok: false,
@@ -621,7 +665,7 @@ async fn test_provider_connection(
             message: "HTTPS is required for non-local providers".into(),
         });
     }
-    if eff_key.is_empty() {
+    if eff_key.is_empty() && !is_loopback {
         return Ok(ConnectionTestResult {
             ok: false,
             latency_ms: 0,
@@ -632,13 +676,16 @@ async fn test_provider_connection(
 
     let url = format!("{openai_base}/models");
     let started = Instant::now();
-    let resp = state
-        .http
-        .get(&url)
-        .bearer_auth(&eff_key)
-        .timeout(Duration::from_secs(8))
-        .send()
-        .await;
+    let client = if is_loopback {
+        loopback_http_client()
+    } else {
+        &state.http
+    };
+    let mut req = client.get(&url).timeout(Duration::from_secs(8));
+    if !eff_key.is_empty() {
+        req = req.bearer_auth(&eff_key);
+    }
+    let resp = req.send().await;
     let latency_ms = started.elapsed().as_millis() as u64;
 
     match resp {
@@ -731,6 +778,7 @@ async fn create_session(
     model: Option<String>,
 ) -> Result<SessionSummary, String> {
     let canon_ws = state.ensure_allowed_workspace(&workspace).await?;
+    let epoch = state.config_epoch.load(Ordering::Acquire);
     let cfg = state.config.read().await.clone();
     let eff_model = model
         .filter(|m| !m.trim().is_empty())
@@ -771,11 +819,12 @@ async fn create_session(
         .lock()
         .await
         .insert(summary.id.clone(), summary.clone());
-    state
-        .handles
-        .lock()
-        .await
-        .insert(summary.id.clone(), handle);
+    let mut handles = state.handles.lock().await;
+    if state.config_epoch.load(Ordering::Acquire) == epoch {
+        handles.insert(summary.id.clone(), handle);
+    } else {
+        let _ = handle.try_send(NativeAgentControl::Cancel);
+    }
     Ok(summary)
 }
 
@@ -1038,6 +1087,774 @@ async fn save_memory(
         _ => return Err("Memory scope must be 'global' or 'project'".into()),
     }
     get_memory(state, workspace).await
+}
+
+const MAX_CONCURRENT_TERM_RUNS: usize = 4;
+
+fn valid_custom_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 48
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err("Name must be 1..48 ASCII letters, digits, '-' or '_'".into());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn valid_run_id(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err("Invalid terminal run_id".into());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn is_non_symlink_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| !m.file_type().is_symlink() && m.is_dir())
+        .unwrap_or(false)
+}
+
+fn check_dir_within_root(d: &Path, root: &Path, create_parents: bool) -> Result<(), String> {
+    match std::fs::symlink_metadata(d) {
+        Ok(m) => {
+            if m.file_type().is_symlink() {
+                return Err("Refusing symlink directory".into());
+            }
+            if !m.is_dir() {
+                return Err("Expected directory".into());
+            }
+            let canon_d = std::fs::canonicalize(d).map_err(|e| e.to_string())?;
+            if !canon_d.starts_with(root) {
+                return Err("Directory escapes authorized root".into());
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if create_parents {
+                std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+                let canon_d = std::fs::canonicalize(d).map_err(|e| e.to_string())?;
+                if !canon_d.starts_with(root) {
+                    return Err("Directory escapes authorized root".into());
+                }
+            }
+            Ok(())
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn resolve_customization_path(
+    kind: &str,
+    scope: &str,
+    name: &str,
+    workspace_canon: Option<&Path>,
+    create_parents: bool,
+) -> Result<(PathBuf, PathBuf, usize), String> {
+    match (kind, scope) {
+        ("agents", "project") => {
+            let root = workspace_canon.ok_or("Workspace required")?;
+            Ok((root.join("AGENTS.md"), root.to_path_buf(), 32 * 1024))
+        }
+        ("rule", "project") => {
+            let root = workspace_canon.ok_or("Workspace required")?;
+            let clean = valid_custom_name(name)?;
+            let tok = root.join(".tokion");
+            let rules = tok.join("rules");
+            check_dir_within_root(&tok, root, create_parents)?;
+            check_dir_within_root(&rules, root, create_parents)?;
+            Ok((
+                rules.join(format!("{clean}.md")),
+                root.to_path_buf(),
+                32 * 1024,
+            ))
+        }
+        ("command", "project") => {
+            let root = workspace_canon.ok_or("Workspace required")?;
+            let clean = valid_custom_name(name)?;
+            let tok = root.join(".tokion");
+            let cmds = tok.join("commands");
+            check_dir_within_root(&tok, root, create_parents)?;
+            check_dir_within_root(&cmds, root, create_parents)?;
+            Ok((
+                cmds.join(format!("{clean}.md")),
+                root.to_path_buf(),
+                16 * 1024,
+            ))
+        }
+        ("command", "global") => {
+            let clean = valid_custom_name(name)?;
+            let dir = global_commands_dir()?;
+            if let Ok(m) = std::fs::symlink_metadata(&dir) {
+                if m.file_type().is_symlink() {
+                    return Err("Refusing symlink directory".into());
+                }
+                if !m.is_dir() {
+                    return Err("Expected directory".into());
+                }
+            } else if create_parents {
+                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            }
+            let root = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+            Ok((dir.join(format!("{clean}.md")), root, 16 * 1024))
+        }
+        _ => Err("Unsupported customization kind/scope".into()),
+    }
+}
+
+fn collect_customizations(workspace_canon: Option<&Path>) -> Vec<CustomizationItem> {
+    let mut items = Vec::new();
+    if let Some(root) = workspace_canon {
+        let agents_path = root.join("AGENTS.md");
+        let agents_bytes = std::fs::symlink_metadata(&agents_path)
+            .ok()
+            .filter(|m| !m.file_type().is_symlink() && m.is_file())
+            .map(|m| m.len() as usize)
+            .unwrap_or(0);
+        items.push(CustomizationItem {
+            kind: "agents".into(),
+            scope: "project".into(),
+            name: "AGENTS".into(),
+            rel_path: "AGENTS.md".into(),
+            bytes: agents_bytes,
+        });
+
+        let tok = root.join(".tokion");
+        if is_non_symlink_dir(&tok) {
+            for (sub, kind) in [("rules", "rule"), ("commands", "command")] {
+                let dir = tok.join(sub);
+                if !is_non_symlink_dir(&dir) {
+                    continue;
+                }
+                if let Ok(rd) = std::fs::read_dir(&dir) {
+                    let mut entries: Vec<_> = rd.flatten().collect();
+                    entries.sort_by_key(|e| e.file_name());
+                    for e in entries {
+                        let p = e.path();
+                        if p.extension().and_then(|s| s.to_str()) != Some("md") {
+                            continue;
+                        }
+                        if let Ok(m) = std::fs::symlink_metadata(&p) {
+                            if m.file_type().is_symlink() || !m.is_file() {
+                                continue;
+                            }
+                            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                                items.push(CustomizationItem {
+                                    kind: kind.into(),
+                                    scope: "project".into(),
+                                    name: stem.to_string(),
+                                    rel_path: format!(".tokion/{sub}/{stem}.md"),
+                                    bytes: m.len() as usize,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(gdir) = global_commands_dir() {
+        if is_non_symlink_dir(&gdir) {
+            if let Ok(rd) = std::fs::read_dir(&gdir) {
+                let mut entries: Vec<_> = rd.flatten().collect();
+                entries.sort_by_key(|e| e.file_name());
+                for e in entries {
+                    let p = e.path();
+                    if p.extension().and_then(|s| s.to_str()) != Some("md") {
+                        continue;
+                    }
+                    if let Ok(m) = std::fs::symlink_metadata(&p) {
+                        if m.file_type().is_symlink() || !m.is_file() {
+                            continue;
+                        }
+                        if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                            items.push(CustomizationItem {
+                                kind: "command".into(),
+                                scope: "global".into(),
+                                name: stem.to_string(),
+                                rel_path: format!("~/.config/tokion-code/commands/{stem}.md"),
+                                bytes: m.len() as usize,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    items
+}
+
+#[tauri::command]
+async fn upsert_mcp_server(
+    state: State<'_, Arc<DesktopState>>,
+    input: UpsertMcpServerInput,
+) -> Result<AppConfigPublic, String> {
+    let mut validated = validate_mcp_server_input(&input)?;
+    let mut cfg_guard = state.config.write().await;
+    let mut next = DesktopConfig::load_or_create(&state.config_path)?;
+    if let Some(existing) = next
+        .mcp_servers
+        .iter_mut()
+        .find(|s| s.name == validated.name)
+    {
+        if !input.clear_secrets {
+            let same_stdio_target = validated.transport == "stdio"
+                && existing.transport == "stdio"
+                && existing.command == validated.command
+                && existing.args == validated.args;
+            if same_stdio_target && validated.env.is_empty() && !existing.env.is_empty() {
+                validated.env = existing.env.clone();
+            }
+            let same_http_target = validated.transport == "http"
+                && existing.transport == "http"
+                && existing.url == validated.url;
+            if same_http_target && validated.headers.is_empty() && !existing.headers.is_empty() {
+                validated.headers = existing.headers.clone();
+            }
+        }
+        *existing = validated;
+    } else {
+        next.mcp_servers.push(validated);
+    }
+    next.save(&state.config_path)?;
+    let public = next.to_public();
+    *cfg_guard = next;
+    state.config_epoch.fetch_add(1, Ordering::Release);
+    drop(cfg_guard);
+    let mut handles = state.handles.lock().await;
+    for (_, h) in handles.drain() {
+        let _ = h.try_send(NativeAgentControl::Cancel);
+    }
+    Ok(public)
+}
+
+#[tauri::command]
+async fn toggle_mcp_server(
+    state: State<'_, Arc<DesktopState>>,
+    name: String,
+    enabled: bool,
+) -> Result<AppConfigPublic, String> {
+    let mut cfg_guard = state.config.write().await;
+    let mut next = DesktopConfig::load_or_create(&state.config_path)?;
+    let server = next
+        .mcp_servers
+        .iter_mut()
+        .find(|s| s.name == name)
+        .ok_or_else(|| "MCP server not found".to_string())?;
+    server.enabled = enabled;
+    next.save(&state.config_path)?;
+    let public = next.to_public();
+    *cfg_guard = next;
+    state.config_epoch.fetch_add(1, Ordering::Release);
+    drop(cfg_guard);
+    let mut handles = state.handles.lock().await;
+    for (_, h) in handles.drain() {
+        let _ = h.try_send(NativeAgentControl::Cancel);
+    }
+    Ok(public)
+}
+
+#[tauri::command]
+async fn delete_mcp_server(
+    state: State<'_, Arc<DesktopState>>,
+    name: String,
+) -> Result<AppConfigPublic, String> {
+    let mut cfg_guard = state.config.write().await;
+    let mut next = DesktopConfig::load_or_create(&state.config_path)?;
+    next.mcp_servers.retain(|s| s.name != name);
+    next.save(&state.config_path)?;
+    let public = next.to_public();
+    *cfg_guard = next;
+    state.config_epoch.fetch_add(1, Ordering::Release);
+    drop(cfg_guard);
+    let mut handles = state.handles.lock().await;
+    for (_, h) in handles.drain() {
+        let _ = h.try_send(NativeAgentControl::Cancel);
+    }
+    Ok(public)
+}
+
+#[tauri::command]
+async fn list_customizations(
+    state: State<'_, Arc<DesktopState>>,
+    workspace: Option<String>,
+) -> Result<CustomizationsBundle, String> {
+    let canon = match workspace.filter(|s| !s.trim().is_empty()) {
+        Some(ws) => Some(state.ensure_allowed_workspace(&ws).await?),
+        None => None,
+    };
+    Ok(CustomizationsBundle {
+        items: collect_customizations(canon.as_deref()),
+    })
+}
+
+#[tauri::command]
+async fn read_customization(
+    state: State<'_, Arc<DesktopState>>,
+    kind: String,
+    scope: String,
+    name: String,
+    workspace: Option<String>,
+) -> Result<String, String> {
+    let canon = match workspace.filter(|s| !s.trim().is_empty()) {
+        Some(ws) => Some(state.ensure_allowed_workspace(&ws).await?),
+        None => None,
+    };
+    let (path, root, max_bytes) =
+        resolve_customization_path(&kind, &scope, &name, canon.as_deref(), false)?;
+    if let Some(parent) = path.parent() {
+        match std::fs::canonicalize(parent) {
+            Ok(cp) if !cp.starts_with(&root) => return Err("Path escapes authorized root".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+            Err(e) => return Err(e.to_string()),
+            Ok(_) => {}
+        }
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = match opts.open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            return Err("Refusing symlink file".into())
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("Target is not a file".into());
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "File exceeds max editable size ({max_bytes} bytes). Open it in the File Viewer instead."
+        ));
+    }
+    Ok(String::from_utf8_lossy(&buf).to_string())
+}
+
+#[tauri::command]
+async fn save_customization(
+    state: State<'_, Arc<DesktopState>>,
+    kind: String,
+    scope: String,
+    name: String,
+    workspace: Option<String>,
+    content: String,
+) -> Result<CustomizationsBundle, String> {
+    let canon = match workspace.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(ws) => Some(state.ensure_allowed_workspace(ws).await?),
+        None => None,
+    };
+    let (path, root, max_bytes) =
+        resolve_customization_path(&kind, &scope, &name, canon.as_deref(), true)?;
+    if content.len() > max_bytes {
+        return Err(format!("Content exceeds max size ({max_bytes} bytes)"));
+    }
+    let parent = path.parent().ok_or("Invalid path")?;
+    check_dir_within_root(parent, &root, false)?;
+    if let Ok(m) = std::fs::symlink_metadata(&path) {
+        if m.file_type().is_symlink() {
+            return Err("Refusing symlink target".into());
+        }
+    }
+    let tmp = parent.join(format!(".custom.tmp-{}", Uuid::new_v4().simple()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp).map_err(|e| e.to_string())?;
+    if let Err(e) = f.write_all(content.as_bytes()).and_then(|()| f.sync_all()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    drop(f);
+    if check_dir_within_root(parent, &root, false).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err("Refusing symlink directory".into());
+    }
+    if let Ok(m) = std::fs::symlink_metadata(&path) {
+        if m.file_type().is_symlink() {
+            let _ = std::fs::remove_file(&tmp);
+            return Err("Refusing symlink target".into());
+        }
+    }
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    Ok(CustomizationsBundle {
+        items: collect_customizations(canon.as_deref()),
+    })
+}
+
+#[tauri::command]
+async fn delete_customization(
+    state: State<'_, Arc<DesktopState>>,
+    kind: String,
+    scope: String,
+    name: String,
+    workspace: Option<String>,
+) -> Result<CustomizationsBundle, String> {
+    if kind == "agents" {
+        return Err("AGENTS.md cannot be deleted from here; clear its text instead".into());
+    }
+    let canon = match workspace.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(ws) => Some(state.ensure_allowed_workspace(ws).await?),
+        None => None,
+    };
+    let (path, root, _) =
+        resolve_customization_path(&kind, &scope, &name, canon.as_deref(), false)?;
+    if let Some(parent) = path.parent() {
+        match std::fs::symlink_metadata(parent) {
+            Ok(m) if m.file_type().is_symlink() => return Err("Refusing symlink directory".into()),
+            Ok(_) => {
+                let cp = std::fs::canonicalize(parent).map_err(|e| e.to_string())?;
+                if !cp.starts_with(&root) {
+                    return Err("Path escapes authorized root".into());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(CustomizationsBundle {
+                    items: collect_customizations(canon.as_deref()),
+                });
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    if let Ok(m) = std::fs::symlink_metadata(&path) {
+        if m.file_type().is_symlink() {
+            return Err("Refusing symlink target".into());
+        }
+        std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+    }
+    Ok(CustomizationsBundle {
+        items: collect_customizations(canon.as_deref()),
+    })
+}
+
+struct Utf8StreamDecoder {
+    pending: Vec<u8>,
+}
+
+impl Utf8StreamDecoder {
+    fn new() -> Self {
+        Self {
+            pending: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) -> String {
+        self.pending.extend_from_slice(bytes);
+        let mut out = String::new();
+        loop {
+            match std::str::from_utf8(&self.pending) {
+                Ok(s) => {
+                    out.push_str(s);
+                    self.pending.clear();
+                    break;
+                }
+                Err(e) => {
+                    let valid = e.valid_up_to();
+                    if valid > 0 {
+                        out.push_str(
+                            std::str::from_utf8(&self.pending[..valid]).unwrap_or_default(),
+                        );
+                        self.pending.drain(..valid);
+                    }
+                    if let Some(err_len) = e.error_len() {
+                        out.push('\u{FFFD}');
+                        self.pending.drain(..err_len);
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn finish(&mut self) -> String {
+        if self.pending.is_empty() {
+            String::new()
+        } else {
+            let s = String::from_utf8_lossy(&self.pending).to_string();
+            self.pending.clear();
+            s
+        }
+    }
+}
+
+struct TermRunGuard {
+    state: Arc<DesktopState>,
+    id: String,
+}
+
+impl Drop for TermRunGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.state.term_cancels.try_lock() {
+            map.remove(&self.id);
+        } else {
+            let state = Arc::clone(&self.state);
+            let id = self.id.clone();
+            tokio::spawn(async move {
+                state.term_cancels.lock().await.remove(&id);
+            });
+        }
+    }
+}
+
+#[cfg(unix)]
+fn kill_process_group(child: &tokio::process::Child) {
+    if let Some(pid) = child.id() {
+        // SAFETY: negative pid targets the child's dedicated process group created via process_group(0).
+        unsafe {
+            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_process_group(_child: &tokio::process::Child) {}
+
+#[tauri::command]
+async fn run_terminal_command(
+    app: AppHandle,
+    state: State<'_, Arc<DesktopState>>,
+    workspace: String,
+    command: String,
+    run_id: Option<String>,
+) -> Result<TerminalRunResult, String> {
+    let canon = state.ensure_allowed_workspace(&workspace).await?;
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return Err("Command cannot be empty".into());
+    }
+    let id = match run_id.filter(|s| !s.trim().is_empty()) {
+        Some(raw) => valid_run_id(&raw)?,
+        None => Uuid::new_v4().to_string(),
+    };
+    let cancel = CancellationToken::new();
+    {
+        let mut map = state.term_cancels.lock().await;
+        if map.len() >= MAX_CONCURRENT_TERM_RUNS {
+            return Err(format!(
+                "Too many concurrent terminal commands (max {MAX_CONCURRENT_TERM_RUNS})"
+            ));
+        }
+        if map.contains_key(&id) {
+            return Err("A terminal command with this run_id is already active".into());
+        }
+        map.insert(id.clone(), cancel.clone());
+    }
+    let _run_guard = TermRunGuard {
+        state: Arc::clone(&*state),
+        id: id.clone(),
+    };
+
+    #[cfg(unix)]
+    let mut cmd = {
+        let mut c = tokio::process::Command::new("/bin/sh");
+        c.arg("-c").arg(trimmed);
+        c.process_group(0);
+        c
+    };
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = tokio::process::Command::new("cmd");
+        c.arg("/C").arg(trimmed);
+        c
+    };
+    let mut child = cmd
+        .current_dir(&canon)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("Failed spawning command: {e}"))?;
+
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let (tx, mut rx) = mpsc::channel::<(&'static str, Vec<u8>)>(64);
+    let stop_readers = CancellationToken::new();
+    let tx_out = tx.clone();
+    let stop_out = stop_readers.clone();
+    let out_task = tokio::spawn(async move {
+        if let Some(ref mut r) = stdout {
+            let mut buf = [0u8; 4096];
+            loop {
+                tokio::select! {
+                    _ = stop_out.cancelled() => break,
+                    res = r.read(&mut buf) => {
+                        match res {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if matches!(tx_out.try_send(("stdout", buf[..n].to_vec())), Err(mpsc::error::TrySendError::Closed(_))) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+    let tx_err = tx.clone();
+    let stop_err = stop_readers.clone();
+    let err_task = tokio::spawn(async move {
+        if let Some(ref mut r) = stderr {
+            let mut buf = [0u8; 4096];
+            loop {
+                tokio::select! {
+                    _ = stop_err.cancelled() => break,
+                    res = r.read(&mut buf) => {
+                        match res {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if matches!(tx_err.try_send(("stderr", buf[..n].to_vec())), Err(mpsc::error::TrySendError::Closed(_))) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+    drop(tx);
+
+    let max_bytes = 256 * 1024usize;
+    let mut sent_bytes = 0usize;
+    let mut truncated = false;
+    let mut timed_out = false;
+    let mut canceled = false;
+    let mut exit_status: Option<std::process::ExitStatus> = None;
+    let mut dec_out = Utf8StreamDecoder::new();
+    let mut dec_err = Utf8StreamDecoder::new();
+    let mut emit_chunk = |stream: &str, data: &str| {
+        if data.is_empty() {
+            return;
+        }
+        if sent_bytes < max_bytes {
+            let rem = max_bytes - sent_bytes;
+            let slice = if data.len() > rem {
+                truncated = true;
+                let mut end = rem;
+                while end > 0 && !data.is_char_boundary(end) {
+                    end -= 1;
+                }
+                &data[..end]
+            } else {
+                data
+            };
+            sent_bytes += slice.len();
+            let _ = app.emit(
+                "tokion://term",
+                &TerminalChunkEvent {
+                    run_id: id.clone(),
+                    stream: stream.to_string(),
+                    data: slice.to_string(),
+                },
+            );
+        } else {
+            truncated = true;
+        }
+    };
+
+    let deadline = tokio::time::sleep(Duration::from_secs(120));
+    tokio::pin!(deadline);
+    let mut wait_done = false;
+    let mut rx_done = false;
+
+    while !wait_done || !rx_done {
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                canceled = true;
+                kill_process_group(&child);
+                let _ = child.kill().await;
+                break;
+            }
+            _ = &mut deadline => {
+                timed_out = true;
+                kill_process_group(&child);
+                let _ = child.kill().await;
+                break;
+            }
+            res = child.wait(), if !wait_done => {
+                exit_status = res.ok();
+                wait_done = true;
+            }
+            chunk = rx.recv(), if !rx_done => {
+                match chunk {
+                    Some((stream, bytes)) => {
+                        let text = if stream == "stdout" {
+                            dec_out.push(&bytes)
+                        } else {
+                            dec_err.push(&bytes)
+                        };
+                        emit_chunk(stream, &text);
+                    }
+                    None => {
+                        rx_done = true;
+                    }
+                }
+            }
+        }
+    }
+
+    stop_readers.cancel();
+    if exit_status.is_none() {
+        exit_status = tokio::time::timeout(Duration::from_secs(2), child.wait())
+            .await
+            .ok()
+            .and_then(|r| r.ok());
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(2), out_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), err_task).await;
+    let tail_out = dec_out.finish();
+    let tail_err = dec_err.finish();
+    emit_chunk("stdout", &tail_out);
+    emit_chunk("stderr", &tail_err);
+
+    Ok(TerminalRunResult {
+        run_id: id,
+        exit_code: exit_status.and_then(|s| s.code()),
+        timed_out,
+        canceled,
+        truncated,
+    })
+}
+
+#[tauri::command]
+async fn cancel_terminal_command(
+    state: State<'_, Arc<DesktopState>>,
+    run_id: String,
+) -> Result<(), String> {
+    if let Some(tok) = state.term_cancels.lock().await.get(&run_id) {
+        tok.cancel();
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1320,6 +2137,15 @@ pub fn run() {
             list_slash_commands,
             get_memory,
             save_memory,
+            upsert_mcp_server,
+            toggle_mcp_server,
+            delete_mcp_server,
+            list_customizations,
+            read_customization,
+            save_customization,
+            delete_customization,
+            run_terminal_command,
+            cancel_terminal_command,
             get_workspace_context,
             get_workspace_diff,
             check_release_update,
@@ -1404,5 +2230,51 @@ mod tests {
 
         let res = search_workspace_files_impl(ws.path(), "chat", 10);
         assert_eq!(res, vec!["src/ui/ChatPane.tsx"]);
+    }
+
+    #[test]
+    fn customizations_crud_validates_names_and_blocks_symlinks() {
+        let ws = tempfile::tempdir().unwrap();
+        let ws_canon = std::fs::canonicalize(ws.path()).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_file = outside.path().join("secret.md");
+        std::fs::write(&outside_file, "SECRET").unwrap();
+
+        let (path, _root, _) =
+            resolve_customization_path("rule", "project", "Rust_Rules", Some(&ws_canon), true)
+                .unwrap();
+        assert!(path.ends_with(".tokion/rules/Rust_Rules.md"));
+        std::fs::write(&path, "# Rust rules").unwrap();
+        let items = collect_customizations(Some(&ws_canon));
+        assert!(items
+            .iter()
+            .any(|i| i.kind == "rule" && i.name == "Rust_Rules"));
+        assert!(
+            resolve_customization_path("rule", "project", "../bad", Some(&ws_canon), false)
+                .is_err()
+        );
+
+        #[cfg(unix)]
+        {
+            let ws2 = tempfile::tempdir().unwrap();
+            let ws2_canon = std::fs::canonicalize(ws2.path()).unwrap();
+            std::fs::create_dir_all(ws2_canon.join(".tokion")).unwrap();
+            std::os::unix::fs::symlink(outside.path(), ws2_canon.join(".tokion/rules")).unwrap();
+            assert!(resolve_customization_path(
+                "rule",
+                "project",
+                "secret",
+                Some(&ws2_canon),
+                false
+            )
+            .is_err());
+
+            let raw = "Привет".as_bytes();
+            let mut dec = Utf8StreamDecoder::new();
+            let mut joined = dec.push(&raw[..3]);
+            joined.push_str(&dec.push(&raw[3..]));
+            joined.push_str(&dec.finish());
+            assert_eq!(joined, "Привет");
+        }
     }
 }

@@ -18,6 +18,8 @@ pub enum ProviderPreset {
     #[default]
     Apirf,
     Tokion,
+    Ollama,
+    LmStudio,
     Custom,
 }
 
@@ -26,6 +28,8 @@ impl ProviderPreset {
         match self {
             ProviderPreset::Apirf => "https://apirf.ru/v1",
             ProviderPreset::Tokion => "https://tokion.io/v1",
+            ProviderPreset::Ollama => "http://127.0.0.1:11434/v1",
+            ProviderPreset::LmStudio => "http://127.0.0.1:1234/v1",
             ProviderPreset::Custom => "",
         }
     }
@@ -34,8 +38,12 @@ impl ProviderPreset {
         match self {
             ProviderPreset::Apirf => "https://apirf.ru/api",
             ProviderPreset::Tokion => "https://tokion.io/api",
-            ProviderPreset::Custom => "",
+            ProviderPreset::Ollama | ProviderPreset::LmStudio | ProviderPreset::Custom => "",
         }
+    }
+
+    pub fn is_local(&self) -> bool {
+        matches!(self, ProviderPreset::Ollama | ProviderPreset::LmStudio)
     }
 }
 
@@ -133,10 +141,214 @@ pub struct McpServerSummary {
     pub name: String,
     pub transport: String,
     pub enabled: bool,
+    pub command: Option<String>,
+    pub args: Vec<String>,
     pub url_host: Option<String>,
     pub has_env: bool,
+    pub env_keys: Vec<String>,
     pub has_headers: bool,
+    pub header_keys: Vec<String>,
     pub args_count: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpsertMcpServerInput {
+    pub name: String,
+    pub transport: String,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub headers: std::collections::HashMap<String, String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub clear_secrets: bool,
+}
+
+const MAX_MCP_MAP_ENTRIES: usize = 64;
+const MAX_MCP_VALUE_BYTES: usize = 4096;
+
+fn validate_env_map(
+    map: &std::collections::HashMap<String, String>,
+) -> Result<std::collections::HashMap<String, String>, String> {
+    if map.len() > MAX_MCP_MAP_ENTRIES {
+        return Err("Too many MCP env entries (max 64)".into());
+    }
+    let mut out = std::collections::HashMap::with_capacity(map.len());
+    for (k, v) in map {
+        let key = k.trim();
+        let valid_key = !key.is_empty()
+            && key.len() <= 128
+            && {
+                let mut bytes = key.bytes();
+                bytes
+                    .next()
+                    .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+                    && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            };
+        if !valid_key {
+            return Err(format!("Invalid MCP env var name: '{key}'"));
+        }
+        if v.len() > MAX_MCP_VALUE_BYTES || v.contains('\0') || v.contains('\r') || v.contains('\n')
+        {
+            return Err(format!("Invalid value for MCP env var '{key}'"));
+        }
+        out.insert(key.to_string(), v.clone());
+    }
+    Ok(out)
+}
+
+fn validate_headers_map(
+    map: &std::collections::HashMap<String, String>,
+) -> Result<std::collections::HashMap<String, String>, String> {
+    if map.len() > MAX_MCP_MAP_ENTRIES {
+        return Err("Too many MCP header entries (max 64)".into());
+    }
+    let mut out = std::collections::HashMap::with_capacity(map.len());
+    for (k, v) in map {
+        let key = k.trim();
+        if key.is_empty()
+            || key.len() > 128
+            || reqwest::header::HeaderName::from_bytes(key.as_bytes()).is_err()
+        {
+            return Err(format!("Invalid MCP header name: '{key}'"));
+        }
+        if v.len() > MAX_MCP_VALUE_BYTES
+            || v.contains('\0')
+            || v.contains('\r')
+            || v.contains('\n')
+            || reqwest::header::HeaderValue::from_str(v).is_err()
+        {
+            return Err(format!("Invalid value for MCP header '{key}'"));
+        }
+        out.insert(key.to_string(), v.clone());
+    }
+    Ok(out)
+}
+
+pub fn redact_mcp_args(args: &[String]) -> Vec<String> {
+    let secret_flags = [
+        "--token",
+        "--api-key",
+        "--apikey",
+        "--key",
+        "--secret",
+        "--password",
+        "--auth",
+        "--authorization",
+        "--header",
+        "-h",
+    ];
+    let mut out = Vec::with_capacity(args.len());
+    let mut mask_next = false;
+    for arg in args {
+        if mask_next {
+            out.push("***".into());
+            mask_next = false;
+            continue;
+        }
+        let low = arg.to_ascii_lowercase();
+        if secret_flags.contains(&low.as_str()) {
+            out.push(arg.clone());
+            mask_next = true;
+            continue;
+        }
+        if let Some((flag, _val)) = arg.split_once('=') {
+            let f_low = flag.to_ascii_lowercase();
+            if secret_flags.contains(&f_low.as_str())
+                || f_low.contains("token")
+                || f_low.contains("secret")
+                || f_low.contains("password")
+                || f_low.contains("api-key")
+                || f_low.contains("api_key")
+            {
+                out.push(format!("{flag}=***"));
+                continue;
+            }
+        }
+        if (low.starts_with("http://") || low.starts_with("https://")) && arg.contains('@') {
+            if let Ok(mut parsed) = reqwest::Url::parse(arg) {
+                if !parsed.username().is_empty() || parsed.password().is_some() {
+                    let _ = parsed.set_username("***");
+                    let _ = parsed.set_password(Some("***"));
+                    out.push(parsed.to_string());
+                    continue;
+                }
+            }
+        }
+        out.push(arg.clone());
+    }
+    out
+}
+
+pub fn validate_mcp_server_input(input: &UpsertMcpServerInput) -> Result<McpServerConfig, String> {
+    let name = input.name.trim();
+    if name.is_empty()
+        || name.len() > 64
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err("MCP server name must be 1..64 ASCII letters, digits, '-' or '_'".into());
+    }
+    let transport = input.transport.trim().to_ascii_lowercase();
+    match transport.as_str() {
+        "stdio" => {
+            let cmd = input
+                .command
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.contains('\0') && !s.contains('\n') && !s.contains('\r'))
+                .ok_or_else(|| "stdio MCP server requires a valid command".to_string())?;
+            if input.args.len() > 64 || input.args.iter().any(|a| a.len() > MAX_MCP_VALUE_BYTES || a.contains('\0')) {
+                return Err("Invalid MCP server args".into());
+            }
+            let env = validate_env_map(&input.env)?;
+            Ok(McpServerConfig {
+                name: name.to_string(),
+                transport,
+                command: Some(cmd.to_string()),
+                args: input.args.iter().filter(|a| !a.is_empty()).cloned().collect(),
+                env,
+                url: None,
+                headers: std::collections::HashMap::new(),
+                enabled: input.enabled,
+            })
+        }
+        "http" => {
+            let raw_url = input
+                .url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "http MCP server requires a URL".to_string())?;
+            let parsed =
+                reqwest::Url::parse(raw_url).map_err(|e| format!("Invalid MCP URL: {e}"))?;
+            let host = parsed.host_str().unwrap_or("");
+            let is_loopback = matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]");
+            if parsed.scheme() != "https" && !(parsed.scheme() == "http" && is_loopback) {
+                return Err("HTTPS is required for non-local MCP servers".into());
+            }
+            let headers = validate_headers_map(&input.headers)?;
+            Ok(McpServerConfig {
+                name: name.to_string(),
+                transport,
+                command: None,
+                args: Vec::new(),
+                env: std::collections::HashMap::new(),
+                url: Some(raw_url.to_string()),
+                headers,
+                enabled: input.enabled,
+            })
+        }
+        _ => Err("MCP transport must be 'stdio' or 'http'".into()),
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -410,13 +622,21 @@ impl DesktopConfig {
                     .as_deref()
                     .and_then(|u| reqwest::Url::parse(u).ok())
                     .and_then(|p| p.host_str().map(String::from));
+                let mut env_keys: Vec<String> = s.env.keys().cloned().collect();
+                env_keys.sort();
+                let mut header_keys: Vec<String> = s.headers.keys().cloned().collect();
+                header_keys.sort();
                 McpServerSummary {
                     name: s.name.clone(),
                     transport: s.transport.clone(),
                     enabled: s.enabled,
+                    command: s.command.clone(),
+                    args: redact_mcp_args(&s.args),
                     url_host,
                     has_env: !s.env.is_empty(),
+                    env_keys,
                     has_headers: !s.headers.is_empty(),
+                    header_keys,
                     args_count: s.args.len(),
                 }
             })
@@ -428,7 +648,7 @@ impl DesktopConfig {
         }
         AppConfigPublic {
             provider: self.provider.clone(),
-            has_api_key: !self.api_key.trim().is_empty(),
+            has_api_key: !self.api_key.trim().is_empty() || self.provider.is_local(),
             custom_openai_base_url: self.custom_openai_base_url.clone(),
             custom_anthropic_base_url: self.custom_anthropic_base_url.clone(),
             default_model: self.default_model.clone(),
@@ -603,5 +823,91 @@ name = "iPhone"
         t2.clear_thinking_budget = true;
         assert!(cfg.apply_update(t2));
         assert_eq!(cfg.thinking_budget, None);
+    }
+
+    #[test]
+    fn local_presets_do_not_require_api_key_and_mcp_validation_works() {
+        let mut cfg = DesktopConfig::generate_default();
+        assert!(!cfg.to_public().has_api_key);
+        cfg.apply_update(empty_update(ProviderPreset::Ollama));
+        assert!(cfg.to_public().has_api_key);
+        assert_eq!(cfg.openai_base_url(), "http://127.0.0.1:11434/v1");
+
+        let ok = validate_mcp_server_input(&UpsertMcpServerInput {
+            name: "filesystem".into(),
+            transport: "stdio".into(),
+            command: Some("npx".into()),
+            args: vec![
+                "-y".into(),
+                "@modelcontextprotocol/server-filesystem".into(),
+                "--token=super-secret-arg".into(),
+                "--api-key".into(),
+                "another-secret".into(),
+                "  keep-spaces  ".into(),
+            ],
+            env: std::collections::HashMap::from([("TOKEN".into(), "secret-val".into())]),
+            url: None,
+            headers: std::collections::HashMap::new(),
+            enabled: true,
+            clear_secrets: false,
+        })
+        .unwrap();
+        assert!(ok.args.iter().any(|a| a == "  keep-spaces  "));
+        cfg.mcp_servers.push(ok);
+        let pub_json = serde_json::to_string(&cfg.to_public()).unwrap();
+        assert!(pub_json.contains("TOKEN"));
+        assert!(!pub_json.contains("secret-val"));
+        assert!(!pub_json.contains("super-secret-arg"));
+        assert!(!pub_json.contains("another-secret"));
+        assert!(pub_json.contains("--token=***"));
+
+        assert!(validate_mcp_server_input(&UpsertMcpServerInput {
+            name: "bad".into(),
+            transport: "http".into(),
+            command: None,
+            args: vec![],
+            env: std::collections::HashMap::new(),
+            url: Some("http://evil.example.com/mcp".into()),
+            headers: std::collections::HashMap::new(),
+            enabled: true,
+            clear_secrets: false,
+        })
+        .is_err());
+
+        // Reject invalid env var name and CRLF header values.
+        assert!(validate_mcp_server_input(&UpsertMcpServerInput {
+            name: "bad_env".into(),
+            transport: "stdio".into(),
+            command: Some("echo".into()),
+            args: vec![],
+            env: std::collections::HashMap::from([("1INVALID".into(), "ok".into())]),
+            url: None,
+            headers: std::collections::HashMap::new(),
+            enabled: true,
+            clear_secrets: false,
+        })
+        .is_err());
+
+        assert!(validate_mcp_server_input(&UpsertMcpServerInput {
+            name: "bad_hdr".into(),
+            transport: "http".into(),
+            command: None,
+            args: vec![],
+            env: std::collections::HashMap::new(),
+            url: Some("https://mcp.example.com".into()),
+            headers: std::collections::HashMap::from([("Authorization".into(), "Bearer x\r\nEvil: 1".into())]),
+            enabled: true,
+            clear_secrets: false,
+        })
+        .is_err());
+
+        // Redact URL credentials in args.
+        let redacted = redact_mcp_args(&[
+            "https://user:pass@secret.example.com/mcp".into(),
+            "-H".into(),
+            "Authorization: Bearer tok".into(),
+        ]);
+        assert!(!redacted.join(" ").contains("pass"));
+        assert!(!redacted.join(" ").contains("Bearer tok"));
     }
 }
