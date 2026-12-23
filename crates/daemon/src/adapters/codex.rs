@@ -293,7 +293,11 @@ pub fn spawn_codex(ctx: SpawnContext) -> Result<AgentHandle, String> {
                             }).await;
                             return;
                         }
-                        Some(AgentControl::PtyInput(_)) | Some(AgentControl::Resize { .. }) => {}
+                        Some(AgentControl::PtyInput(_))
+                        | Some(AgentControl::Resize { .. })
+                        | Some(AgentControl::SetMode(_))
+                        | Some(AgentControl::UndoCheckpoint(_))
+                        | Some(AgentControl::Compact) => {}
                     }
                 }
             }

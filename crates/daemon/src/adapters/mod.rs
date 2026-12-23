@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use tokio::sync::mpsc;
-use tokion_code_protocol::{ApprovalPolicy, DaemonEvent};
+use tokion_code_protocol::{AgentMode, ApprovalPolicy, DaemonEvent};
 
 use crate::approval::ApprovalBroker;
 use crate::config::DaemonConfig;
@@ -68,6 +68,9 @@ pub enum AgentControl {
     Prompt(String),
     PtyInput(String),
     Resize { cols: u16, rows: u16 },
+    SetMode(AgentMode),
+    UndoCheckpoint(String),
+    Compact,
     Cancel,
 }
 
@@ -98,6 +101,27 @@ impl AgentHandle {
     pub async fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {
         self.tx
             .send(AgentControl::Resize { cols, rows })
+            .await
+            .map_err(|_| "agent session closed".to_string())
+    }
+
+    pub async fn set_mode(&self, mode: AgentMode) -> Result<(), String> {
+        self.tx
+            .send(AgentControl::SetMode(mode))
+            .await
+            .map_err(|_| "agent session closed".to_string())
+    }
+
+    pub async fn undo_checkpoint(&self, checkpoint_id: String) -> Result<(), String> {
+        self.tx
+            .send(AgentControl::UndoCheckpoint(checkpoint_id))
+            .await
+            .map_err(|_| "agent session closed".to_string())
+    }
+
+    pub async fn compact(&self) -> Result<(), String> {
+        self.tx
+            .send(AgentControl::Compact)
             .await
             .map_err(|_| "agent session closed".to_string())
     }

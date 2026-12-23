@@ -7,18 +7,22 @@ use std::time::Duration;
 
 use chrono::{Timelike, Utc};
 use tokio::sync::{broadcast, mpsc, Mutex, RwLock};
+use tokion_code_core::engine::{spawn_native_agent, NativeAgentConfig, NativeAgentControl};
+use tokion_code_core::provider::{fetch_models, ProviderConfig};
+use tokion_code_core::storage::SessionStore;
 use tokion_code_protocol::{
-    AgentKind, ApprovalDecision, ClientCommand, CronJobSummary, DaemonEvent, PairingUri,
-    RelayFrame, SessionStatus, SessionSummary, WorktreeInfo,
+    AgentKind, AgentMode, ApprovalDecision, CheckpointInfo, ClientCommand, CronJobSummary,
+    DaemonEvent, ModelInfo, PairingUri, RelayFrame, SessionMessage, SessionStatus, SessionSummary,
+    WorktreeInfo,
 };
 use uuid::Uuid;
 
 use crate::adapters::{
-    claude::spawn_claude, codex::spawn_codex, opencode::spawn_opencode, pty::spawn_pty, AgentEnv,
-    AgentHandle, SpawnContext,
+    claude::spawn_claude, codex::spawn_codex, opencode::spawn_opencode, pty::spawn_pty,
+    AgentControl, AgentEnv, AgentHandle, SpawnContext,
 };
 use crate::approval::ApprovalBroker;
-use crate::config::{DaemonConfig, PairedDevice, ProviderPreset};
+use crate::config::{default_db_path, DaemonConfig, PairedDevice, ProviderPreset};
 use crate::scheduler::CronSchedule;
 use crate::worktree;
 
@@ -39,22 +43,50 @@ struct SessionEntry {
 pub struct AppContext {
     pub config: Arc<RwLock<DaemonConfig>>,
     pub config_path: PathBuf,
+    pub store: Arc<SessionStore>,
     pub approvals: ApprovalBroker,
     pub events_tx: broadcast::Sender<DaemonEvent>,
     sessions: Arc<Mutex<HashMap<String, SessionEntry>>>,
+    resume_lock: Arc<Mutex<()>>,
     pairing: Arc<Mutex<Option<ActivePairing>>>,
     http: reqwest::Client,
 }
 
 impl AppContext {
     pub fn new(config: DaemonConfig, config_path: PathBuf) -> Self {
+        let db_path = default_db_path(&config_path);
+        let store = match SessionStore::open(&db_path) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(
+                    path = %db_path.display(),
+                    error = %e,
+                    "failed to open SQLite session store; falling back to in-memory DB"
+                );
+                SessionStore::open_in_memory().expect("sqlite in-memory store")
+            }
+        };
+        let persisted = store.list_sessions().unwrap_or_default();
+        let mut initial_sessions = HashMap::new();
+        for s in persisted {
+            initial_sessions.insert(
+                s.id.clone(),
+                SessionEntry {
+                    summary: s,
+                    handle: None,
+                    events: VecDeque::new(),
+                },
+            );
+        }
         let (events_tx, _) = broadcast::channel(512);
         let ctx = Self {
             config: Arc::new(RwLock::new(config)),
             config_path,
+            store: Arc::new(store),
             approvals: ApprovalBroker::default(),
             events_tx,
-            sessions: Arc::new(Mutex::new(HashMap::new())),
+            sessions: Arc::new(Mutex::new(initial_sessions)),
+            resume_lock: Arc::new(Mutex::new(())),
             pairing: Arc::new(Mutex::new(None)),
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(10))
@@ -80,6 +112,12 @@ impl AppContext {
                     DaemonEvent::SessionStatusChanged { status, .. } => {
                         entry.summary.status = *status;
                         entry.summary.updated_at = Utc::now();
+                        let _ = self.store.upsert_session(&entry.summary);
+                    }
+                    DaemonEvent::ModeChanged { mode, .. } => {
+                        entry.summary.mode = *mode;
+                        entry.summary.updated_at = Utc::now();
+                        let _ = self.store.upsert_session(&entry.summary);
                     }
                     DaemonEvent::UsageUpdated {
                         input_tokens,
@@ -93,6 +131,7 @@ impl AppContext {
                         entry.summary.cached_tokens = *cached_tokens;
                         entry.summary.estimated_cost_usd = *cost_usd;
                         entry.summary.updated_at = Utc::now();
+                        let _ = self.store.upsert_session(&entry.summary);
                     }
                     _ => {
                         entry.summary.updated_at = Utc::now();
@@ -164,8 +203,9 @@ impl AppContext {
         if eq.unwrap_u8() != 1 {
             return Ok(false);
         }
-        // Save updated config to disk BEFORE mutating in-memory paired_devices or consuming code.
-        let mut next_cfg = self.config.read().await.clone();
+        // Hold config write lock across clone-update-save so concurrent revoke_device is never overwritten.
+        let mut cfg = self.config.write().await;
+        let mut next_cfg = cfg.clone();
         next_cfg.paired_devices.retain(|d| d.client_id != client_id);
         next_cfg.paired_devices.push(PairedDevice {
             client_id: client_id.to_string(),
@@ -177,7 +217,7 @@ impl AppContext {
         next_cfg
             .save(&self.config_path)
             .map_err(|e| e.to_string())?;
-        *self.config.write().await = next_cfg;
+        *cfg = next_cfg;
         *pguard = None;
         Ok(true)
     }
@@ -202,6 +242,31 @@ impl AppContext {
         &self,
         title: Option<String>,
         agent: AgentKind,
+        model: Option<String>,
+        workspace: String,
+        worktree_slug: Option<String>,
+        initial_prompt: Option<String>,
+        command: Option<Vec<String>>,
+    ) -> Result<SessionSummary, String> {
+        self.create_session_with_mode(
+            title,
+            agent,
+            AgentMode::Build,
+            model,
+            workspace,
+            worktree_slug,
+            initial_prompt,
+            command,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_session_with_mode(
+        &self,
+        title: Option<String>,
+        agent: AgentKind,
+        mode: AgentMode,
         model: Option<String>,
         workspace: String,
         worktree_slug: Option<String>,
@@ -259,6 +324,7 @@ impl AppContext {
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| format!("{} · {}", agent.as_str(), short_dir(&target_dir))),
             agent,
+            mode,
             model: eff_model.clone(),
             workspace: target_dir.to_string_lossy().to_string(),
             worktree_slug,
@@ -270,6 +336,8 @@ impl AppContext {
             cached_tokens: 0,
             estimated_cost_usd: 0.0,
         };
+
+        let _ = self.store.upsert_session(&summary);
 
         // Register session BEFORE spawning process / event forwarder so fast exits never lose events.
         self.sessions.lock().await.insert(
@@ -291,7 +359,7 @@ impl AppContext {
 
         // Only inject API keys into known coding-agent binaries, not arbitrary shells.
         let inject_keys = match agent {
-            AgentKind::ClaudeCode | AgentKind::CodexCli | AgentKind::OpenCode => true,
+            AgentKind::Native | AgentKind::ClaudeCode | AgentKind::CodexCli | AgentKind::OpenCode => true,
             AgentKind::Pty => command
                 .as_ref()
                 .and_then(|argv| argv.first())
@@ -304,23 +372,35 @@ impl AppContext {
             HashMap::new()
         };
 
-        let spawn_ctx = SpawnContext {
-            session_id: session_id.clone(),
-            workspace: target_dir,
-            model: eff_model,
-            initial_prompt,
-            command,
-            env: env_vars,
-            approval_policy: cfg.approval_policy,
-            approvals: self.approvals.clone(),
-            events_tx: ev_tx,
-        };
-
-        let spawn_res = match agent {
-            AgentKind::ClaudeCode => spawn_claude(spawn_ctx),
-            AgentKind::CodexCli => spawn_codex(spawn_ctx),
-            AgentKind::OpenCode => spawn_opencode(spawn_ctx),
-            AgentKind::Pty => spawn_pty(spawn_ctx),
+        let spawn_res = if agent == AgentKind::Native {
+            self.spawn_native_bridge(
+                &cfg,
+                session_id.clone(),
+                target_dir,
+                mode,
+                eff_model,
+                initial_prompt,
+                ev_tx,
+            )
+        } else {
+            let spawn_ctx = SpawnContext {
+                session_id: session_id.clone(),
+                workspace: target_dir,
+                model: eff_model,
+                initial_prompt,
+                command,
+                env: env_vars,
+                approval_policy: cfg.approval_policy,
+                approvals: self.approvals.clone(),
+                events_tx: ev_tx,
+            };
+            match agent {
+                AgentKind::ClaudeCode => spawn_claude(spawn_ctx),
+                AgentKind::CodexCli => spawn_codex(spawn_ctx),
+                AgentKind::OpenCode => spawn_opencode(spawn_ctx),
+                AgentKind::Pty => spawn_pty(spawn_ctx),
+                AgentKind::Native => unreachable!(),
+            }
         };
         let handle = match spawn_res {
             Ok(h) => h,
@@ -339,15 +419,160 @@ impl AppContext {
         Ok(summary)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_native_bridge(
+        &self,
+        cfg: &DaemonConfig,
+        session_id: String,
+        workspace: PathBuf,
+        mode: AgentMode,
+        model: Option<String>,
+        initial_prompt: Option<String>,
+        events_tx: mpsc::Sender<DaemonEvent>,
+    ) -> Result<AgentHandle, String> {
+        let model_name = model
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| {
+                if cfg.default_model.trim().is_empty() {
+                    "claude-sonnet-5.5".to_string()
+                } else {
+                    cfg.default_model.trim().to_string()
+                }
+            });
+        let provider = ProviderConfig {
+            openai_base_url: cfg.openai_base_url().to_string(),
+            anthropic_base_url: cfg.anthropic_base_url().to_string(),
+            api_key: cfg.api_key.clone(),
+            model: model_name,
+            max_tokens: 8192,
+            thinking_budget: cfg.thinking_budget,
+        };
+        let native = spawn_native_agent(NativeAgentConfig {
+            session_id,
+            workspace,
+            provider,
+            mode,
+            approval_policy: cfg.approval_policy,
+            approvals: self.approvals.clone(),
+            store: Arc::clone(&self.store),
+            mcp_servers: cfg.mcp_servers.clone(),
+            lsp_enabled: cfg.lsp_enabled,
+            initial_prompt,
+            events_tx,
+        })?;
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<AgentControl>(32);
+        tokio::spawn(async move {
+            while let Some(ctrl) = ctrl_rx.recv().await {
+                match ctrl {
+                    AgentControl::Prompt(p) => {
+                        let _ = native.send(NativeAgentControl::Prompt(p)).await;
+                    }
+                    AgentControl::SetMode(m) => {
+                        let _ = native.send(NativeAgentControl::SetMode(m)).await;
+                    }
+                    AgentControl::UndoCheckpoint(cp) => {
+                        let _ = native.send(NativeAgentControl::UndoCheckpoint(cp)).await;
+                    }
+                    AgentControl::Compact => {
+                        let _ = native.send(NativeAgentControl::Compact).await;
+                    }
+                    AgentControl::Cancel => {
+                        let _ = native.send(NativeAgentControl::Cancel).await;
+                    }
+                    AgentControl::PtyInput(_) | AgentControl::Resize { .. } => {}
+                }
+            }
+        });
+        Ok(AgentHandle::new(ctrl_tx))
+    }
+
+    async fn ensure_handle(&self, session_id: &str, require_native: bool) -> Result<AgentHandle, String> {
+        let _resume_guard = self.resume_lock.lock().await;
+        let maybe_summary = {
+            let guard = self.sessions.lock().await;
+            let entry = guard
+                .get(session_id)
+                .ok_or_else(|| "session not found".to_string())?;
+            if require_native && entry.summary.agent != AgentKind::Native {
+                return Err("operation is only supported for native agent sessions".to_string());
+            }
+            if let Some(h) = entry.handle.clone() {
+                return Ok(h);
+            }
+            if entry.summary.agent != AgentKind::Native {
+                return Err("session process is not running".to_string());
+            }
+            entry.summary.clone()
+        };
+        let cfg = self.config.read().await.clone();
+        if !cfg.is_path_allowed(Path::new(&maybe_summary.workspace)) {
+            return Err("workspace path is outside allowed_roots".to_string());
+        }
+        let (ev_tx, mut ev_rx) = mpsc::channel::<DaemonEvent>(128);
+        let this = self.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = ev_rx.recv().await {
+                this.emit_event(ev).await;
+            }
+        });
+        let handle = self.spawn_native_bridge(
+            &cfg,
+            maybe_summary.id,
+            PathBuf::from(maybe_summary.workspace),
+            maybe_summary.mode,
+            maybe_summary.model,
+            None,
+            ev_tx,
+        )?;
+        if let Some(entry) = self.sessions.lock().await.get_mut(session_id) {
+            entry.handle = Some(handle.clone());
+        }
+        Ok(handle)
+    }
+
     pub async fn send_prompt(&self, session_id: &str, text: String) -> Result<(), String> {
-        let handle = self
-            .sessions
-            .lock()
-            .await
-            .get(session_id)
-            .and_then(|e| e.handle.clone())
-            .ok_or_else(|| "session not found".to_string())?;
+        let handle = self.ensure_handle(session_id, false).await?;
         handle.send_prompt(text).await
+    }
+
+    pub async fn set_mode(&self, session_id: &str, mode: AgentMode) -> Result<(), String> {
+        let handle = self.ensure_handle(session_id, true).await?;
+        handle.set_mode(mode).await
+    }
+
+    pub async fn undo_checkpoint(
+        &self,
+        session_id: &str,
+        checkpoint_id: String,
+    ) -> Result<(), String> {
+        let handle = self.ensure_handle(session_id, true).await?;
+        handle.undo_checkpoint(checkpoint_id).await
+    }
+
+    pub async fn compact_session(&self, session_id: &str) -> Result<(), String> {
+        let handle = self.ensure_handle(session_id, true).await?;
+        handle.compact().await
+    }
+
+    pub async fn session_messages(&self, session_id: &str) -> Result<Vec<SessionMessage>, String> {
+        self.store.load_messages(session_id)
+    }
+
+    pub async fn list_checkpoints(&self, session_id: &str) -> Result<Vec<CheckpointInfo>, String> {
+        self.store.list_checkpoints(session_id)
+    }
+
+    pub async fn list_models(&self) -> Vec<ModelInfo> {
+        let cfg = self.config.read().await.clone();
+        let prov = ProviderConfig {
+            openai_base_url: cfg.openai_base_url().to_string(),
+            anthropic_base_url: cfg.anthropic_base_url().to_string(),
+            api_key: cfg.api_key,
+            model: cfg.default_model,
+            max_tokens: 4096,
+            thinking_budget: cfg.thinking_budget,
+        };
+        fetch_models(&self.http, &prov).await
     }
 
     pub async fn send_pty_input(&self, session_id: &str, data: String) -> Result<(), String> {
@@ -400,6 +625,9 @@ impl AppContext {
             .get(session_id)
             .map(|e| PathBuf::from(&e.summary.workspace))
             .ok_or_else(|| "session not found".to_string())?;
+        if !self.config.read().await.is_path_allowed(&ws) {
+            return Err("workspace path is outside allowed_roots".to_string());
+        }
         worktree::worktree_diff(&ws)
             .await
             .map_err(|e| e.to_string())
@@ -496,6 +724,7 @@ impl AppContext {
             ClientCommand::CreateSession {
                 title,
                 agent,
+                mode,
                 model,
                 workspace,
                 worktree_slug,
@@ -503,9 +732,10 @@ impl AppContext {
                 command,
             } => {
                 let _ = self
-                    .create_session(
+                    .create_session_with_mode(
                         title,
                         agent,
+                        mode,
                         model,
                         workspace,
                         worktree_slug,
@@ -578,6 +808,23 @@ impl AppContext {
                 self.delete_cron_job(&job_id).await?;
                 Ok(None)
             }
+            ClientCommand::SetMode { session_id, mode } => {
+                self.set_mode(&session_id, mode).await?;
+                Ok(None)
+            }
+            ClientCommand::UndoCheckpoint {
+                session_id,
+                checkpoint_id,
+            } => {
+                self.undo_checkpoint(&session_id, checkpoint_id).await?;
+                Ok(None)
+            }
+            ClientCommand::CompactSession { session_id } => {
+                self.compact_session(&session_id).await?;
+                Ok(None)
+            }
+            ClientCommand::ListModels => Ok(None),
+            ClientCommand::GetSessionMessages { .. } => Ok(None),
             ClientCommand::Ping { ts_ms } => Ok(Some(RelayFrame::Pong { ts_ms })),
         }
     }
@@ -665,7 +912,11 @@ fn event_session_id(ev: &DaemonEvent) -> Option<&str> {
         | DaemonEvent::ToolResult { session_id, .. }
         | DaemonEvent::PtyOutput { session_id, .. }
         | DaemonEvent::DiffUpdated { session_id, .. }
-        | DaemonEvent::UsageUpdated { session_id, .. } => Some(session_id),
+        | DaemonEvent::UsageUpdated { session_id, .. }
+        | DaemonEvent::CheckpointCreated { session_id, .. }
+        | DaemonEvent::SessionCompacted { session_id, .. }
+        | DaemonEvent::ModeChanged { session_id, .. }
+        | DaemonEvent::TodoUpdated { session_id, .. } => Some(session_id),
         DaemonEvent::ApprovalRequested { request } => Some(&request.session_id),
         DaemonEvent::Error { session_id, .. } => session_id.as_deref(),
         DaemonEvent::ApprovalResolved { .. } | DaemonEvent::CronRunFinished { .. } => None,

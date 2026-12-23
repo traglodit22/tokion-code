@@ -17,7 +17,8 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand, ValueEnum};
 use qrcode::render::unicode;
 use qrcode::QrCode;
-use tokion_code_protocol::ApprovalPolicy;
+use tokion_code_core::{detect_lsp_servers, run_oneshot, ProviderConfig};
+use tokion_code_protocol::{AgentMode, ApprovalPolicy};
 use tracing_subscriber::EnvFilter;
 
 use crate::adapters::check_binary_available;
@@ -87,7 +88,19 @@ enum Commands {
         #[arg(long, default_value = "http://127.0.0.1:7337")]
         daemon_url: String,
     },
-    /// Check installed agents, git, and config health
+    /// Run a single prompt headlessly with the built-in native agent (streams to stdout)
+    Run {
+        prompt: String,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long, default_value = "build")]
+        mode: String,
+        #[arg(long)]
+        policy: Option<String>,
+    },
+    /// Check installed agents, git, LSP servers, MCP config, and provider health
     Doctor,
     /// Manage paired remote devices
     Devices {
@@ -296,35 +309,110 @@ async fn run(cmd: Commands, cfg_path: PathBuf) -> Result<(), String> {
             println!("\nURI: {uri_str}");
             Ok(())
         }
+        Commands::Run {
+            prompt,
+            workspace,
+            model,
+            mode,
+            policy,
+        } => {
+            let cfg = DaemonConfig::load_or_create(&cfg_path).map_err(|e| e.to_string())?;
+            let ws = workspace
+                .or_else(|| std::env::current_dir().ok())
+                .ok_or_else(|| "could not determine workspace directory".to_string())?;
+            let eff_mode = match mode.trim().to_ascii_lowercase().as_str() {
+                "plan" => AgentMode::Plan,
+                "review" => AgentMode::Review,
+                _ => AgentMode::Build,
+            };
+            let eff_policy = match policy.as_deref().unwrap_or("").trim().to_ascii_lowercase().as_str() {
+                "always_ask" | "always-ask" => ApprovalPolicy::AlwaysAsk,
+                "auto_approve" | "auto-approve" => ApprovalPolicy::AutoApprove,
+                "safe" => ApprovalPolicy::Safe,
+                _ => cfg.approval_policy,
+            };
+            let model_name = model.unwrap_or_else(|| {
+                if cfg.default_model.trim().is_empty() {
+                    "claude-sonnet-5.5".into()
+                } else {
+                    cfg.default_model.clone()
+                }
+            });
+            let provider = ProviderConfig {
+                openai_base_url: cfg.openai_base_url().to_string(),
+                anthropic_base_url: cfg.anthropic_base_url().to_string(),
+                api_key: cfg.api_key,
+                model: model_name,
+                max_tokens: 8192,
+                thinking_budget: cfg.thinking_budget,
+            };
+            run_oneshot(
+                ws,
+                provider,
+                eff_mode,
+                eff_policy,
+                cfg.mcp_servers,
+                cfg.lsp_enabled,
+                prompt,
+            )
+            .await
+        }
         Commands::Doctor => {
             let cfg = DaemonConfig::load_or_create(&cfg_path).ok();
             println!("Tokion Code v{} doctor:", env!("CARGO_PKG_VERSION"));
-            for bin in ["git", "claude", "codex", "opencode", "aider"] {
-                match check_binary_available(bin) {
-                    Some(p) => println!("  [OK] {bin:<10} {}", p.display()),
-                    None => println!("  [--] {bin:<10} not found in PATH"),
-                }
-            }
-            if let Some(c) = cfg {
+            println!("  [OK] native     built-in OpenCode-grade Rust agent engine");
+            if let Some(ref c) = cfg {
+                let db_path = config::default_db_path(&cfg_path);
+                let db_ok = tokion_code_core::SessionStore::open(&db_path).is_ok();
+                println!(
+                    "  [{}] sqlite     {} ({})",
+                    if db_ok { "OK" } else { "!!" },
+                    db_path.display(),
+                    if db_ok { "ready" } else { "error" }
+                );
                 println!(
                     "  [OK] config     {} ({:?})",
                     cfg_path.display(),
                     c.provider
                 );
                 println!(
-                    "  [OK] api_key    {}",
+                    "  [{}] api_key    {}",
+                    if c.api_key.is_empty() { "--" } else { "OK" },
                     if c.api_key.is_empty() {
-                        "not set (BYOK/login)"
+                        "not set (run `tokion-code login`)"
                     } else {
                         "configured"
                     }
                 );
+                println!(
+                    "  [OK] model      {}",
+                    if c.default_model.is_empty() {
+                        "claude-sonnet-5.5"
+                    } else {
+                        &c.default_model
+                    }
+                );
+                println!("  [OK] mcp        {} server(s) configured", c.mcp_servers.len());
                 println!("  [OK] devices    {} paired", c.paired_devices.len());
             } else {
                 println!(
                     "  [--] config     missing or unreadable at {}",
                     cfg_path.display()
                 );
+            }
+            println!("  LSP diagnostics:");
+            for (bin, found) in detect_lsp_servers() {
+                match found {
+                    Some(p) => println!("    [OK] {bin:<28} {}", p.display()),
+                    None => println!("    [--] {bin:<28} not found (optional)"),
+                }
+            }
+            println!("  Optional external agents:");
+            for bin in ["git", "claude", "codex", "opencode", "aider"] {
+                match check_binary_available(bin) {
+                    Some(p) => println!("    [OK] {bin:<10} {}", p.display()),
+                    None => println!("    [--] {bin:<10} not found in PATH"),
+                }
             }
             Ok(())
         }

@@ -131,6 +131,9 @@ pub fn spawn_pty(ctx: SpawnContext) -> Result<AgentHandle, String> {
                             }).await;
                             return;
                         }
+                        Some(AgentControl::SetMode(_))
+                        | Some(AgentControl::UndoCheckpoint(_))
+                        | Some(AgentControl::Compact) => {}
                     }
                 }
             }

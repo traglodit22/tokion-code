@@ -1,0 +1,29 @@
+[package]
+name = "tokion-code-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Reusable native AI coding agent engine, LLM providers, tools, SQLite storage, MCP, and LSP for Tokion Code"
+
+[dependencies]
+chrono = { version = "0.4", features = ["clock", "serde"] }
+futures-util = "0.3"
+globset = "0.4"
+ignore = "0.4"
+regex = "1.11"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+similar = "2.6"
+thiserror = "2.0"
+tokion-code-protocol = { path = "../protocol" }
+tokio = { version = "1.42", features = ["full"] }
+tokio-util = "0.7"
+tracing = "0.1"
+uuid = { version = "1.11", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3.14"
+wiremock = "0.6"

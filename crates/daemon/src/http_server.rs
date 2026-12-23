@@ -16,7 +16,9 @@ use qrcode::QrCode;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use subtle::ConstantTimeEq;
-use tokion_code_protocol::{AgentKind, ApprovalDecision, ClientCommand, CronJobSummary};
+use tokion_code_protocol::{
+    AgentKind, AgentMode, ApprovalDecision, ClientCommand, CronJobSummary,
+};
 
 use crate::session::AppContext;
 
@@ -83,9 +85,16 @@ pub fn build_router(ctx: AppContext) -> Router {
         .route("/api/status", get(status))
         .route("/api/sessions", get(list_sessions).post(create_session))
         .route("/api/sessions/{id}/events", get(session_events))
+        .route("/api/sessions/{id}/messages", get(session_messages))
+        .route("/api/sessions/{id}/checkpoints", get(session_checkpoints))
+        .route("/api/sessions/{id}/undo", post(session_undo))
+        .route("/api/sessions/{id}/mode", post(session_mode))
+        .route("/api/sessions/{id}/compact", post(session_compact))
         .route("/api/sessions/{id}/prompt", post(send_prompt))
         .route("/api/sessions/{id}/cancel", post(cancel_session))
         .route("/api/sessions/{id}/diff", get(session_diff))
+        .route("/api/models", get(list_models))
+        .route("/api/mcp/servers", get(list_mcp_servers))
         .route("/api/approvals", get(list_approvals))
         .route("/api/approvals/{id}", post(resolve_approval))
         .route("/api/worktrees", get(list_worktrees).post(create_worktree))
@@ -171,7 +180,10 @@ async fn list_sessions(State(ctx): State<AppContext>, headers: HeaderMap) -> Res
 #[derive(Deserialize)]
 struct CreateSessionBody {
     title: Option<String>,
+    #[serde(default)]
     agent: AgentKind,
+    #[serde(default)]
+    mode: AgentMode,
     model: Option<String>,
     workspace: String,
     worktree_slug: Option<String>,
@@ -188,9 +200,10 @@ async fn create_session(
         return r;
     }
     match ctx
-        .create_session(
+        .create_session_with_mode(
             body.title,
             body.agent,
+            body.mode,
             body.model,
             body.workspace,
             body.worktree_slug,
@@ -202,6 +215,125 @@ async fn create_session(
         Ok(s) => (StatusCode::CREATED, Json(json!({ "session": s }))).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
+}
+
+async fn session_messages(
+    State(ctx): State<AppContext>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(r) = require_auth(&ctx, &headers).await {
+        return r;
+    }
+    match ctx.session_messages(&id).await {
+        Ok(messages) => Json(json!({ "messages": messages })).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn session_checkpoints(
+    State(ctx): State<AppContext>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(r) = require_auth(&ctx, &headers).await {
+        return r;
+    }
+    match ctx.list_checkpoints(&id).await {
+        Ok(checkpoints) => Json(json!({ "checkpoints": checkpoints })).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct UndoBody {
+    checkpoint_id: String,
+}
+
+async fn session_undo(
+    State(ctx): State<AppContext>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<UndoBody>,
+) -> Response {
+    if let Err(r) = require_auth(&ctx, &headers).await {
+        return r;
+    }
+    match ctx.undo_checkpoint(&id, body.checkpoint_id).await {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ModeBody {
+    mode: AgentMode,
+}
+
+async fn session_mode(
+    State(ctx): State<AppContext>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<ModeBody>,
+) -> Response {
+    if let Err(r) = require_auth(&ctx, &headers).await {
+        return r;
+    }
+    match ctx.set_mode(&id, body.mode).await {
+        Ok(()) => Json(json!({ "ok": true, "mode": body.mode })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn session_compact(
+    State(ctx): State<AppContext>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(r) = require_auth(&ctx, &headers).await {
+        return r;
+    }
+    match ctx.compact_session(&id).await {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
+    }
+}
+
+async fn list_models(State(ctx): State<AppContext>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_auth(&ctx, &headers).await {
+        return r;
+    }
+    Json(json!({ "models": ctx.list_models().await })).into_response()
+}
+
+async fn list_mcp_servers(State(ctx): State<AppContext>, headers: HeaderMap) -> Response {
+    if let Err(r) = require_auth(&ctx, &headers).await {
+        return r;
+    }
+    let servers: Vec<Value> = ctx
+        .config
+        .read()
+        .await
+        .mcp_servers
+        .iter()
+        .map(|s| {
+            let url_host = s
+                .url
+                .as_deref()
+                .and_then(|u| reqwest::Url::parse(u).ok())
+                .and_then(|p| p.host_str().map(String::from));
+            json!({
+                "name": s.name,
+                "transport": s.transport,
+                "enabled": s.enabled,
+                "url_host": url_host,
+                "has_env": !s.env.is_empty(),
+                "has_headers": !s.headers.is_empty(),
+                "args_count": s.args.len(),
+            })
+        })
+        .collect();
+    Json(json!({ "servers": servers })).into_response()
 }
 
 async fn session_events(

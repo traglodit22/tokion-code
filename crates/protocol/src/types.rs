@@ -1,12 +1,16 @@
 //! Wire protocol types shared between the Tokion Code daemon, relay, and Web/mobile clients.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentKind {
+    #[default]
+    Native,
     ClaudeCode,
     CodexCli,
     OpenCode,
@@ -16,12 +20,97 @@ pub enum AgentKind {
 impl AgentKind {
     pub fn as_str(&self) -> &'static str {
         match self {
+            AgentKind::Native => "native",
             AgentKind::ClaudeCode => "claude_code",
             AgentKind::CodexCli => "codex_cli",
             AgentKind::OpenCode => "open_code",
             AgentKind::Pty => "pty",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentMode {
+    #[default]
+    Build,
+    Plan,
+    Review,
+}
+
+impl AgentMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AgentMode::Build => "build",
+            AgentMode::Plan => "plan",
+            AgentMode::Review => "review",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TodoItem {
+    pub id: String,
+    pub content: String,
+    /// `"pending" | "in_progress" | "completed"`
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckpointInfo {
+    pub id: String,
+    pub session_id: String,
+    pub tree_oid: String,
+    pub label: String,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionMessage {
+    pub id: String,
+    pub session_id: String,
+    pub role: String,
+    pub content_json: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_micros: i64,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelInfo {
+    pub id: String,
+    pub name: String,
+    pub provider: String,
+    #[serde(default)]
+    pub context_window: Option<u64>,
+    #[serde(default = "default_true")]
+    pub supports_tools: bool,
+    #[serde(default)]
+    pub supports_thinking: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpServerConfig {
+    pub name: String,
+    /// `"stdio" | "http"`
+    pub transport: String,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,6 +167,8 @@ pub struct SessionSummary {
     pub id: String,
     pub title: String,
     pub agent: AgentKind,
+    #[serde(default)]
+    pub mode: AgentMode,
     pub model: Option<String>,
     pub workspace: String,
     pub worktree_slug: Option<String>,
@@ -171,6 +262,23 @@ pub enum DaemonEvent {
         ok: bool,
         summary: String,
     },
+    CheckpointCreated {
+        session_id: String,
+        checkpoint: CheckpointInfo,
+    },
+    SessionCompacted {
+        session_id: String,
+        removed_messages: usize,
+        summary_preview: String,
+    },
+    ModeChanged {
+        session_id: String,
+        mode: AgentMode,
+    },
+    TodoUpdated {
+        session_id: String,
+        todos: Vec<TodoItem>,
+    },
     Error {
         session_id: Option<String>,
         message: String,
@@ -182,7 +290,10 @@ pub enum DaemonEvent {
 pub enum ClientCommand {
     CreateSession {
         title: Option<String>,
+        #[serde(default)]
         agent: AgentKind,
+        #[serde(default)]
+        mode: AgentMode,
         model: Option<String>,
         workspace: String,
         worktree_slug: Option<String>,
@@ -228,6 +339,21 @@ pub enum ClientCommand {
     },
     DeleteCronJob {
         job_id: String,
+    },
+    SetMode {
+        session_id: String,
+        mode: AgentMode,
+    },
+    UndoCheckpoint {
+        session_id: String,
+        checkpoint_id: String,
+    },
+    CompactSession {
+        session_id: String,
+    },
+    ListModels,
+    GetSessionMessages {
+        session_id: String,
     },
     Ping {
         ts_ms: i64,

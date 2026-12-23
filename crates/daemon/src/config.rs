@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokion_code_protocol::{ApprovalPolicy, CronJobSummary, DeviceKeypair};
+use tokion_code_protocol::{ApprovalPolicy, CronJobSummary, DeviceKeypair, McpServerConfig};
 use uuid::Uuid;
 
 #[derive(Debug, Error)]
@@ -101,6 +101,20 @@ pub struct DaemonConfig {
     pub paired_devices: Vec<PairedDevice>,
     #[serde(default)]
     pub cron_jobs: Vec<CronJobSummary>,
+    #[serde(default)]
+    pub mcp_servers: Vec<McpServerConfig>,
+    #[serde(default = "default_true")]
+    pub lsp_enabled: bool,
+    #[serde(default)]
+    pub thinking_budget: Option<u32>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+pub fn default_db_path(config_path: &Path) -> PathBuf {
+    config_path.with_file_name("sessions.db")
 }
 
 impl DaemonConfig {
@@ -125,6 +139,9 @@ impl DaemonConfig {
             allowed_roots: Vec::new(),
             paired_devices: Vec::new(),
             cron_jobs: Vec::new(),
+            mcp_servers: Vec::new(),
+            lsp_enabled: true,
+            thinking_budget: None,
         }
     }
 

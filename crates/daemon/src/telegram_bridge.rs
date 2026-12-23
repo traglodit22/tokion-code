@@ -378,7 +378,7 @@ pub fn spawn_telegram_bridge(ctx: AppContext, preferred_workspace: Option<PathBu
                                     if let Err(e) = ctx_c
                                         .create_session(
                                             Some(title),
-                                            AgentKind::ClaudeCode,
+                                            AgentKind::Native,
                                             None,
                                             ws_c,
                                             None,

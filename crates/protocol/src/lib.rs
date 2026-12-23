@@ -5,7 +5,8 @@ pub mod types;
 
 pub use crypto::{ChannelRole, CryptoError, DeviceKeypair, E2eChannel, PROTOCOL_VERSION};
 pub use types::{
-    AgentKind, ApprovalDecision, ApprovalPolicy, ApprovalRequest, ApprovalRisk, ClientCommand,
-    CronJobSummary, DaemonEvent, EncryptedEnvelope, PairingUri, RelayFrame, SessionStatus,
-    SessionSummary, WorktreeInfo,
+    AgentKind, AgentMode, ApprovalDecision, ApprovalPolicy, ApprovalRequest, ApprovalRisk,
+    CheckpointInfo, ClientCommand, CronJobSummary, DaemonEvent, EncryptedEnvelope, McpServerConfig,
+    ModelInfo, PairingUri, RelayFrame, SessionMessage, SessionStatus, SessionSummary, TodoItem,
+    WorktreeInfo,
 };
