@@ -236,6 +236,9 @@ describe("i18n and UI helpers", () => {
         const pkgArg = preset.args[1] ?? "";
         expect(pkgArg).toMatch(/@\d+\.\d+\.\d+$/);
         expect(pkgArg).not.toContain("@latest");
+      } else if (preset.command === "uvx") {
+        const pkgArg = preset.args[0] ?? "";
+        expect(pkgArg).toMatch(/==\d+\.\d+\.\d+$/);
       }
     }
   });

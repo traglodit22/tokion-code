@@ -429,11 +429,22 @@ class WebDaemonTransport implements TokionTransport {
 
   async listSessions(workspace: string): Promise<SessionSummary[]> {
     const data = await this.req<{ sessions: SessionSummary[] }>("/api/sessions");
-    const normWs = workspace.replace(/[\\/]+$/, "");
-    // Strictly isolate to native agent sessions in the selected workspace so prompts never enter PTY shells.
-    return (data.sessions || []).filter(
-      (s) => s.agent === "native" && (!normWs || s.workspace.replace(/[\\/]+$/, "") === normWs)
-    );
+    const normWs = workspace === "/" ? "/" : workspace.replace(/[\\/]+$/, "");
+    // Strictly isolate to native agent sessions in the selected workspace or its child worktrees.
+    return (data.sessions || []).filter((s) => {
+      if (s.agent !== "native") return false;
+      if (!normWs) return true;
+      const sw = s.workspace === "/" ? "/" : s.workspace.replace(/[\\/]+$/, "");
+      if (sw === normWs) return true;
+      return Boolean(
+        s.worktree_slug &&
+          !s.worktree_slug.includes("/") &&
+          !s.worktree_slug.includes("\\") &&
+          s.worktree_slug !== ".." &&
+          (sw === `${normWs}/.tokion-worktrees/${s.worktree_slug}` ||
+            sw === `${normWs}\\.tokion-worktrees\\${s.worktree_slug}`)
+      );
+    });
   }
 
   async createSession(workspace: string, mode: AgentMode, model?: string): Promise<SessionSummary> {
@@ -604,7 +615,10 @@ class WebDaemonTransport implements TokionTransport {
 
   async getDiff(workspace: string): Promise<DiffResult> {
     const sessions = await this.listSessions(workspace);
-    const active = sessions.find((s) => s.workspace === workspace) || sessions[0];
+    const normWs = workspace === "/" ? "/" : workspace.replace(/[\\/]+$/, "");
+    const active = sessions.find(
+      (s) => (s.workspace === "/" ? "/" : s.workspace.replace(/[\\/]+$/, "")) === normWs
+    );
     if (!active) return { status: "", diff: "" };
     return this.req(`/api/sessions/${encodeURIComponent(active.id)}/diff`);
   }
@@ -615,8 +629,8 @@ class WebDaemonTransport implements TokionTransport {
 
   async checkReleaseUpdate(): Promise<UpdateCheckResult> {
     return {
-      current_version: "0.6.0",
-      latest_version: "0.6.0",
+      current_version: "0.6.1",
+      latest_version: "0.6.1",
       has_update: false,
       release_url: "https://github.com/traglodit22/tokion-code/releases/latest",
       notes: "",

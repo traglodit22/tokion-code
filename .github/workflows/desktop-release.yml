@@ -23,6 +23,7 @@ jobs:
             args: --target x86_64-pc-windows-msvc
             updater_key: windows-x86_64
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -189,6 +190,11 @@ jobs:
             latest.platforms = latest.platforms || {};
             for (const m of metas) {
               const data = JSON.parse(fs.readFileSync(path.join("desktop-dist", m), "utf8"));
+              const fileName = data.entry && data.entry.url ? path.basename(data.entry.url) : "";
+              if (!fileName || !fs.existsSync(path.join("desktop-dist", fileName))) {
+                console.error("Missing updater archive for metadata:", m, fileName);
+                process.exit(1);
+              }
               latest.version = data.version;
               latest.pub_date = data.pub_date;
               latest.platforms[data.key] = data.entry;
@@ -215,6 +221,7 @@ jobs:
             arch_label: x64
             updater_key: darwin-x86_64
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -299,7 +306,7 @@ jobs:
           if-no-files-found: error
 
   publish-macos:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: ${{ always() && startsWith(github.ref, 'refs/tags/v') }}
     needs: build-macos
     concurrency:
       group: release-manifest-${{ github.ref }}
@@ -309,6 +316,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
+        continue-on-error: true
         with:
           pattern: desktop-macos-*
           path: desktop-dist
@@ -321,6 +329,10 @@ jobs:
           HAS_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
         run: |
           set -euo pipefail
+          if [ ! -d desktop-dist ] || [ -z "$(ls -A desktop-dist 2>/dev/null || true)" ]; then
+            echo "No macOS artifacts produced; skipping macOS publish cleanly."
+            exit 0
+          fi
           for attempt in 1 2 3 4 5; do
             if gh release view "$TAG" >/dev/null 2>&1; then
               break
@@ -354,6 +366,11 @@ jobs:
             latest.platforms = latest.platforms || {};
             for (const m of metas) {
               const data = JSON.parse(fs.readFileSync(path.join("desktop-dist", m), "utf8"));
+              const fileName = data.entry && data.entry.url ? path.basename(data.entry.url) : "";
+              if (!fileName || !fs.existsSync(path.join("desktop-dist", fileName))) {
+                console.error("Missing updater archive for metadata:", m, fileName);
+                process.exit(1);
+              }
               latest.version = data.version;
               latest.pub_date = data.pub_date;
               latest.platforms[data.key] = data.entry;

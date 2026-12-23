@@ -4,6 +4,7 @@ mod adapters;
 mod approval;
 mod config;
 mod http_server;
+mod mcp_server;
 mod relay_client;
 mod scheduler;
 mod service;
@@ -140,6 +141,12 @@ enum Commands {
         #[arg(long)]
         write: bool,
     },
+    /// Run the official Tokion MCP stdio server (balance, security audits, marketplace inquiries)
+    McpServe {
+        /// Optional origin override (https://apirf.ru or https://tokion.io)
+        #[arg(long, env = "TOKION_ORIGIN")]
+        origin: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -156,6 +163,7 @@ enum DevicesAction {
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
@@ -740,6 +748,32 @@ async fn run(cmd: Commands, cfg_path: PathBuf) -> Result<(), String> {
                 }
             }
             Ok(())
+        }
+        Commands::McpServe { origin } => {
+            let cfg = DaemonConfig::load_or_create(&cfg_path).map_err(|e| e.to_string())?;
+            let default_origin = if cfg.provider == ProviderPreset::Tokion {
+                "https://tokion.io"
+            } else {
+                "https://apirf.ru"
+            };
+            let target_origin =
+                mcp_server::validate_tokion_origin(origin.as_deref().unwrap_or(default_origin))?;
+            // Explicit TOKION_API_KEY env wins; only reuse config.api_key if provider matches origin!
+            let env_key = std::env::var("TOKION_API_KEY")
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let matching_cfg_key = match (cfg.provider, target_origin) {
+                (ProviderPreset::Apirf, "https://apirf.ru")
+                | (ProviderPreset::Tokion, "https://tokion.io") => cfg.api_key.trim().to_string(),
+                _ => String::new(),
+            };
+            let key = if !env_key.is_empty() {
+                env_key
+            } else {
+                matching_cfg_key
+            };
+            mcp_server::run_mcp_stdio(target_origin, key).await
         }
     }
 }

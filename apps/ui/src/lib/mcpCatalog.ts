@@ -66,13 +66,22 @@ export const MCP_CATALOG: McpCatalogPreset[] = [
     args: ["-y", "@upstash/context7-mcp@4.9.19"],
   },
   {
+    id: "tokion-tools",
+    title: "Tokion Tools",
+    descEn: "Live balance, website security audits & marketplace API via tokion-code",
+    descRu: "Живой баланс, аудит безопасности сайтов и заявки маркетплейса",
+    transport: "stdio",
+    command: "tokion-code",
+    args: ["mcp-serve"],
+  },
+  {
     id: "fetch",
     title: "Web Fetch",
     descEn: "Fetch & convert web pages to clean Markdown",
     descRu: "Загрузка веб-страниц и конвертация в Markdown",
     transport: "stdio",
     command: "uvx",
-    args: ["mcp-server-fetch"],
+    args: ["mcp-server-fetch==2026.12.18"],
   },
   {
     id: "sequential-thinking",
