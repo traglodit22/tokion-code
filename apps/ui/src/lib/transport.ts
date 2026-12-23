@@ -87,6 +87,7 @@ export interface TokionTransport {
   removeWorktree(workspace: string, slug: string, force: boolean): Promise<void>;
   getWorkspaceContext(workspace: string): Promise<WorkspaceContextInfo>;
   getDiff(workspace: string): Promise<DiffResult>;
+  applyDiffHunk(workspace: string, patch: string, action: "stage" | "revert"): Promise<DiffResult>;
   checkReleaseUpdate(): Promise<UpdateCheckResult>;
   installSignedUpdate(onProgress?: (pct: number | null) => void): Promise<boolean>;
   resolveApproval(decision: ApprovalDecision): Promise<void>;
@@ -286,6 +287,9 @@ class TauriTransport implements TokionTransport {
   }
   getDiff(workspace: string): Promise<DiffResult> {
     return invoke("get_workspace_diff", { workspace });
+  }
+  applyDiffHunk(workspace: string, patch: string, action: "stage" | "revert"): Promise<DiffResult> {
+    return invoke("apply_diff_hunk", { workspace, patch, action });
   }
   checkReleaseUpdate(): Promise<UpdateCheckResult> {
     return invoke("check_release_update");
@@ -605,10 +609,14 @@ class WebDaemonTransport implements TokionTransport {
     return this.req(`/api/sessions/${encodeURIComponent(active.id)}/diff`);
   }
 
+  async applyDiffHunk(): Promise<DiffResult> {
+    throw new Error("Diff hunk staging/reverting is available in Desktop mode.");
+  }
+
   async checkReleaseUpdate(): Promise<UpdateCheckResult> {
     return {
-      current_version: "0.3.0",
-      latest_version: "0.3.0",
+      current_version: "0.6.0",
+      latest_version: "0.6.0",
       has_update: false,
       release_url: "https://github.com/traglodit22/tokion-code/releases/latest",
       notes: "",

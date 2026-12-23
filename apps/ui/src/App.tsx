@@ -20,6 +20,7 @@ import { SettingsModal } from "./components/SettingsModal";
 import { Sidebar } from "./components/Sidebar";
 import { TerminalPane } from "./components/TerminalPane";
 import { TopBar } from "./components/TopBar";
+import { WorktreeDashboard } from "./components/WorktreeDashboard";
 import { CommandPalette, type PaletteAction } from "./components/ui/CommandPalette";
 import { t } from "./lib/i18n";
 import { applyDaemonEventToChat, hydrateMessagesToChat } from "./lib/reducer";
@@ -110,6 +111,7 @@ export function App() {
   const [tokens, setTokens] = useState({ in: 0, out: 0, cached: 0 });
   const [view, setView] = useState<CenterView>("chat");
   const [diff, setDiff] = useState<DiffResult>({ status: "", diff: "" });
+  const [diffWorkspace, setDiffWorkspace] = useState("");
   const [openFile, setOpenFile] = useState<WorkspaceFileContent | null>(null);
   const [highlightLine, setHighlightLine] = useState<number | null>(null);
   const [slashCommands, setSlashCommands] = useState<SlashCommandInfo[]>([]);
@@ -239,6 +241,7 @@ export function App() {
       if (!ws) {
         setContext(EMPTY_CONTEXT);
         setDiff({ status: "", diff: "" });
+        setDiffWorkspace("");
         return;
       }
       const [ctx, d, cmds] = await Promise.all([
@@ -249,6 +252,7 @@ export function App() {
       if (metaGenRef.current !== mgen || effectiveWorkspaceRef.current !== ws) return;
       setContext(ctx);
       setDiff(d);
+      setDiffWorkspace(ws);
       setSlashCommands(cmds);
     },
     [transport]
@@ -295,6 +299,7 @@ export function App() {
       setOpenFile(null);
       setContext(EMPTY_CONTEXT);
       setDiff({ status: "", diff: "" });
+      setDiffWorkspace("");
       setStatus("idle");
       if (!ws) return;
       void refreshWorkspaceMeta(ws);
@@ -430,7 +435,9 @@ export function App() {
           setTodos(ev.todos);
         }
         if (ev.type === "diff_updated" && ev.session_id === activeIdRef.current) {
+          metaGenRef.current += 1;
           setDiff({ status: ev.status, diff: ev.diff });
+          setDiffWorkspace(effectiveWorkspaceRef.current);
         }
         if (ev.type === "approval_requested") {
           setApprovals((prev) => [...prev, ev.request]);
@@ -546,7 +553,12 @@ export function App() {
     setCheckpoints(cps);
     setTodos(tds);
     setView("chat");
-    effectiveWorkspaceRef.current = s.workspace || workspaceRef.current;
+    const nextWs = s.workspace || workspaceRef.current;
+    if (nextWs !== effectiveWorkspaceRef.current) {
+      setDiff({ status: "", diff: "" });
+      setDiffWorkspace("");
+    }
+    effectiveWorkspaceRef.current = nextWs;
     if (s.workspace) {
       void refreshWorkspaceMeta(s.workspace);
     }
@@ -691,6 +703,46 @@ export function App() {
     const d = await transport.getDiff(requestedWs).catch(() => ({ status: "", diff: "" }));
     if (metaGenRef.current !== mgen || effectiveWorkspaceRef.current !== requestedWs) return;
     setDiff(d);
+    setDiffWorkspace(requestedWs);
+  };
+
+  const handleApplyDiffHunk = async (patch: string, action: "stage" | "revert") => {
+    const requestedWs = effectiveWorkspace;
+    if (!requestedWs || diffWorkspace !== requestedWs) return;
+    const d = await transport.applyDiffHunk(requestedWs, patch, action);
+    if (effectiveWorkspaceRef.current !== requestedWs) return;
+    metaGenRef.current += 1;
+    setDiff(d);
+    setDiffWorkspace(requestedWs);
+  };
+
+  const handleLaunchWorktreeTask = async (slug: string, initialPrompt: string) => {
+    const targetWs = workspace;
+    if (!targetWs) return;
+    const gen = loadGenRef.current;
+    const created = await transport.createWorktreeSession(targetWs, slug, null, mode, model);
+    if (workspaceRef.current !== targetWs || loadGenRef.current !== gen) return;
+    setSessions((prev) => [created, ...prev.filter((s) => s.id !== created.id)]);
+    await handleSelectSession(created);
+    const trimmed = initialPrompt.trim();
+    if (trimmed && activeIdRef.current === created.id) {
+      setEntries((prev) => [
+        ...prev,
+        { kind: "user", id: `wt_u_${Date.now()}`, text: trimmed },
+      ]);
+      try {
+        await transport.sendPrompt(created.id, trimmed);
+      } catch (e) {
+        setEntries((prev) => [
+          ...prev,
+          {
+            kind: "system",
+            id: `wt_err_${Date.now()}`,
+            text: `[${t(lang, "error_prefix")}] ${e instanceof Error ? e.message : String(e)}`,
+          },
+        ]);
+      }
+    }
   };
 
   const handleSaveConfig = async (input: SaveConfigInput) => {
@@ -920,6 +972,7 @@ export function App() {
           openFileName={openFile?.rel_path ?? null}
           gitBranch={context.git_branch}
           changedCount={changedFiles.length}
+          agentsBadgeCount={sessions.filter((s) => s.status === "running" || Boolean(s.worktree_slug)).length}
           inputTokens={tokens.in}
           outputTokens={tokens.out}
           inspectorOpen={inspectorOpen}
@@ -988,7 +1041,26 @@ export function App() {
               />
             )}
             {view === "diff" && (
-              <DiffPane lang={lang} diff={diff} onRefresh={() => void handleRefreshDiff()} />
+              <DiffPane
+                lang={lang}
+                diff={diff}
+                stale={Boolean(effectiveWorkspace) && diffWorkspace !== effectiveWorkspace}
+                onRefresh={() => void handleRefreshDiff()}
+                onApplyHunk={transport.kind === "tauri" ? handleApplyDiffHunk : undefined}
+              />
+            )}
+            {view === "agents" && (
+              <WorktreeDashboard
+                lang={lang}
+                workspace={workspace}
+                sessions={sessions}
+                activeSessionId={activeSessionId}
+                canManageWorktrees={transport.kind === "tauri"}
+                onSelectSession={(s) => void handleSelectSession(s)}
+                onCancelSession={(sid) => transport.cancelSession(sid)}
+                onLaunchWorktreeTask={transport.kind === "tauri" ? handleLaunchWorktreeTask : undefined}
+                onRemoveWorktree={transport.kind === "tauri" ? handleRemoveWorktree : undefined}
+              />
             )}
             <TerminalPane
               hidden={view !== "terminal"}

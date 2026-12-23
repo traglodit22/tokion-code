@@ -279,7 +279,9 @@ async fn run(cmd: Commands, cfg_path: PathBuf) -> Result<(), String> {
             };
             let key = if web {
                 if preset == ProviderPreset::Custom {
-                    return Err("--web login is available for --provider apirf or --provider tokion".into());
+                    return Err(
+                        "--web login is available for --provider apirf or --provider tokion".into(),
+                    );
                 }
                 let origin = preset.origin();
                 let http = reqwest::Client::builder()
@@ -306,12 +308,18 @@ async fn run(cmd: Commands, cfg_path: PathBuf) -> Result<(), String> {
                 let user_code = start_val
                     .get("user_code")
                     .and_then(|v| v.as_str())
-                    .filter(|s| (4..=12).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+                    .filter(|s| {
+                        (4..=12).contains(&s.len())
+                            && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    })
                     .ok_or("Invalid user_code from server")?;
                 let verify_url = start_val
                     .get("verification_url")
                     .and_then(|v| v.as_str())
-                    .filter(|s| s.starts_with(&format!("{origin}/code/connect?")) && !s.bytes().any(|b| b < 0x20 || b == 0x7f))
+                    .filter(|s| {
+                        s.starts_with(&format!("{origin}/code/connect?"))
+                            && !s.bytes().any(|b| b < 0x20 || b == 0x7f)
+                    })
                     .ok_or("Invalid verification_url origin from server")?;
                 let interval = start_val
                     .get("interval_sec")
@@ -325,7 +333,8 @@ async fn run(cmd: Commands, cfg_path: PathBuf) -> Result<(), String> {
                     .min(900);
                 println!("Open in browser: {verify_url}");
                 println!("Confirm code:    {user_code}");
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(expires_in);
+                let deadline =
+                    std::time::Instant::now() + std::time::Duration::from_secs(expires_in);
                 let mut approved_key = None;
                 while std::time::Instant::now() < deadline {
                     tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
@@ -354,24 +363,31 @@ async fn run(cmd: Commands, cfg_path: PathBuf) -> Result<(), String> {
                     }
                     match v.get("status").and_then(|s| s.as_str()).unwrap_or("") {
                         "approved" => {
-                            if let Some(k) = v.get("api_key").and_then(|s| s.as_str()).filter(|s| !s.is_empty()) {
+                            if let Some(k) = v
+                                .get("api_key")
+                                .and_then(|s| s.as_str())
+                                .filter(|s| !s.is_empty())
+                            {
                                 approved_key = Some(k.to_string());
                                 break;
                             }
                         }
-                        "expired" => return Err("Device login code expired. Run `tokion-code login --web` again.".into()),
+                        "expired" => {
+                            return Err(
+                                "Device login code expired. Run `tokion-code login --web` again."
+                                    .into(),
+                            )
+                        }
                         _ => {}
                     }
                 }
                 approved_key.ok_or("Device login timed out")?
             } else {
-                let k = api_key
-                    .as_deref()
-                    .map(str::trim)
-                    .unwrap_or("")
-                    .to_string();
+                let k = api_key.as_deref().map(str::trim).unwrap_or("").to_string();
                 if k.is_empty() {
-                    return Err("Provide --api-key YOUR_KEY or use --web for 1-click browser login".into());
+                    return Err(
+                        "Provide --api-key YOUR_KEY or use --web for 1-click browser login".into(),
+                    );
                 }
                 k
             };

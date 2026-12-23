@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { extractMentionQuery, parseFileLineRef } from "../components/ChatPane";
-import { parseStatusLines } from "../components/DiffPane";
+import { parseDiffHunks, parseStatusLines } from "../components/DiffPane";
 import { filterDropdownOptions } from "../components/ui/Dropdown";
 import { normalizeLang, t } from "../lib/i18n";
 import { parseMarkdown } from "../lib/markdown";
@@ -192,5 +192,51 @@ describe("i18n and UI helpers", () => {
     expect(() => buildPresetMcpInput(pg, "/repo", "   ")).toThrow(/secret/i);
     const ok = buildPresetMcpInput(gh, "/repo", "ghp_test123");
     expect(ok.env).toEqual({ GITHUB_PERSONAL_ACCESS_TOKEN: "ghp_test123" });
+  });
+
+  it("parses multi-hunk git diffs into valid standalone patches and pins npx MCP versions", () => {
+    const sample = [
+      "diff --git a/src/foo.rs b/src/foo.rs",
+      "index 1111111..2222222 100644",
+      "--- a/src/foo.rs",
+      "+++ b/src/foo.rs",
+      "@@ -1 +1 @@",
+      "-old1",
+      "+new1",
+      "@@ -10 +10 @@",
+      "-old2",
+      "+new2",
+    ].join("\n");
+    const files = parseDiffHunks(sample);
+    expect(files).toHaveLength(1);
+    expect(files[0].path).toBe("src/foo.rs");
+    expect(files[0].hunks).toHaveLength(2);
+    expect(files[0].hunks[0].patch).toContain("diff --git a/src/foo.rs b/src/foo.rs\n");
+    expect(files[0].hunks[0].patch).toContain("@@ -1 +1 @@\n-old1\n+new1\n");
+    expect(files[0].hunks[0].patch).not.toContain("+new2");
+    expect(files[0].hunks[1].patch.endsWith("\n")).toBe(true);
+
+    // Preserves CRLF line endings inside patch, flags truncation & /dev/null unsupported patches.
+    const crlfDiff = "diff --git a/w.txt b/w.txt\n--- a/w.txt\n+++ b/w.txt\n@@ -1 +1 @@\n-a\r\n+b\r\n";
+    const crlfFiles = parseDiffHunks(crlfDiff);
+    expect(crlfFiles[0].hunks[0].patch).toContain("-a\r\n+b\r\n");
+
+    const truncDiff = "diff --git a/t.txt b/t.txt\n--- a/t.txt\n+++ b/t.txt\n@@ -1 +1 @@\n-a\n+b\n…[diff truncated]\n";
+    expect(parseDiffHunks(truncDiff)[0].hunks[0].truncated).toBe(true);
+
+    const newFileDiff = "diff --git a/n.txt b/n.txt\nnew file mode 100644\n--- /dev/null\n+++ b/n.txt\n@@ -0,0 +1 @@\n+hi\n";
+    expect(parseDiffHunks(newFileDiff)[0].hunks[0].unsupported).toBe(true);
+
+    expect(parseStatusLines(' M "dir/my file.txt"\n')).toEqual([
+      { status: "M", path: "dir/my file.txt" },
+    ]);
+
+    for (const preset of MCP_CATALOG) {
+      if (preset.command === "npx") {
+        const pkgArg = preset.args[1] ?? "";
+        expect(pkgArg).toMatch(/@\d+\.\d+\.\d+$/);
+        expect(pkgArg).not.toContain("@latest");
+      }
+    }
   });
 });

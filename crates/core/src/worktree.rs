@@ -274,7 +274,10 @@ pub async fn remove_worktree(
         return Err(WorktreeError::PathForbidden);
     }
     let target = std::fs::canonicalize(&target_raw).map_err(|_| WorktreeError::PathForbidden)?;
-    if target != target_raw || target.parent() != Some(wt_base.as_path()) || !target.starts_with(&wt_base) {
+    if target != target_raw
+        || target.parent() != Some(wt_base.as_path())
+        || !target.starts_with(&wt_base)
+    {
         return Err(WorktreeError::PathForbidden);
     }
     if !force {

@@ -183,15 +183,13 @@ fn validate_env_map(
     let mut out = std::collections::HashMap::with_capacity(map.len());
     for (k, v) in map {
         let key = k.trim();
-        let valid_key = !key.is_empty()
-            && key.len() <= 128
-            && {
-                let mut bytes = key.bytes();
-                bytes
-                    .next()
-                    .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-                    && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            };
+        let valid_key = !key.is_empty() && key.len() <= 128 && {
+            let mut bytes = key.bytes();
+            bytes
+                .next()
+                .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+                && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        };
         if !valid_key {
             return Err(format!("Invalid MCP env var name: '{key}'"));
         }
@@ -304,9 +302,16 @@ pub fn validate_mcp_server_input(input: &UpsertMcpServerInput) -> Result<McpServ
                 .command
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty() && !s.contains('\0') && !s.contains('\n') && !s.contains('\r'))
+                .filter(|s| {
+                    !s.is_empty() && !s.contains('\0') && !s.contains('\n') && !s.contains('\r')
+                })
                 .ok_or_else(|| "stdio MCP server requires a valid command".to_string())?;
-            if input.args.len() > 64 || input.args.iter().any(|a| a.len() > MAX_MCP_VALUE_BYTES || a.contains('\0')) {
+            if input.args.len() > 64
+                || input
+                    .args
+                    .iter()
+                    .any(|a| a.len() > MAX_MCP_VALUE_BYTES || a.contains('\0'))
+            {
                 return Err("Invalid MCP server args".into());
             }
             let env = validate_env_map(&input.env)?;
@@ -314,7 +319,12 @@ pub fn validate_mcp_server_input(input: &UpsertMcpServerInput) -> Result<McpServ
                 name: name.to_string(),
                 transport,
                 command: Some(cmd.to_string()),
-                args: input.args.iter().filter(|a| !a.is_empty()).cloned().collect(),
+                args: input
+                    .args
+                    .iter()
+                    .filter(|a| !a.is_empty())
+                    .cloned()
+                    .collect(),
                 env,
                 url: None,
                 headers: std::collections::HashMap::new(),
@@ -895,7 +905,10 @@ name = "iPhone"
             args: vec![],
             env: std::collections::HashMap::new(),
             url: Some("https://mcp.example.com".into()),
-            headers: std::collections::HashMap::from([("Authorization".into(), "Bearer x\r\nEvil: 1".into())]),
+            headers: std::collections::HashMap::from([(
+                "Authorization".into(),
+                "Bearer x\r\nEvil: 1".into()
+            )]),
             enabled: true,
             clear_secrets: false,
         })

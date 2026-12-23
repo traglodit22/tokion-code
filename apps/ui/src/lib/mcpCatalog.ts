@@ -22,7 +22,7 @@ export const MCP_CATALOG: McpCatalogPreset[] = [
     descRu: "Чтение и запись файлов внутри открытого проекта",
     transport: "stdio",
     command: "npx",
-    args: ["-y", "@modelcontextprotocol/server-filesystem"],
+    args: ["-y", "@modelcontextprotocol/server-filesystem@2.5.0"],
     needsWorkspaceArg: true,
   },
   {
@@ -32,7 +32,7 @@ export const MCP_CATALOG: McpCatalogPreset[] = [
     descRu: "Issues, PR, поиск по коду и работа с репозиториями",
     transport: "stdio",
     command: "npx",
-    args: ["-y", "@modelcontextprotocol/server-github"],
+    args: ["-y", "@modelcontextprotocol/server-github@2025.4.8"],
     envKey: "GITHUB_PERSONAL_ACCESS_TOKEN",
     envPlaceholder: "ghp_...",
   },
@@ -43,7 +43,7 @@ export const MCP_CATALOG: McpCatalogPreset[] = [
     descRu: "Просмотр схем и SQL-запросы к PostgreSQL",
     transport: "stdio",
     command: "npx",
-    args: ["-y", "@modelcontextprotocol/server-postgres"],
+    args: ["-y", "@modelcontextprotocol/server-postgres@0.6.2"],
     envKey: "POSTGRES_URL",
     envPlaceholder: "postgresql://user:pass@localhost:5432/db",
   },
@@ -54,7 +54,7 @@ export const MCP_CATALOG: McpCatalogPreset[] = [
     descRu: "Автоматизация браузера и проверка UI",
     transport: "stdio",
     command: "npx",
-    args: ["-y", "@playwright/mcp@latest"],
+    args: ["-y", "@playwright/mcp@0.0.88"],
   },
   {
     id: "context7",
@@ -63,7 +63,7 @@ export const MCP_CATALOG: McpCatalogPreset[] = [
     descRu: "Актуальная документация библиотек и фреймворков",
     transport: "stdio",
     command: "npx",
-    args: ["-y", "@upstash/context7-mcp"],
+    args: ["-y", "@upstash/context7-mcp@4.9.19"],
   },
   {
     id: "fetch",
@@ -81,7 +81,7 @@ export const MCP_CATALOG: McpCatalogPreset[] = [
     descRu: "Структурированное пошаговое рассуждение",
     transport: "stdio",
     command: "npx",
-    args: ["-y", "@modelcontextprotocol/server-sequential-thinking"],
+    args: ["-y", "@modelcontextprotocol/server-sequential-thinking@2.2.2"],
   },
   {
     id: "memory-graph",
@@ -90,7 +90,7 @@ export const MCP_CATALOG: McpCatalogPreset[] = [
     descRu: "Долгая графовая память сущностей и связей",
     transport: "stdio",
     command: "npx",
-    args: ["-y", "@modelcontextprotocol/server-memory"],
+    args: ["-y", "@modelcontextprotocol/server-memory@2.2.4"],
   },
 ];
 

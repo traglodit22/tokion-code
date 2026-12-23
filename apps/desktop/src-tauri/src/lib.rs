@@ -2038,8 +2038,7 @@ async fn start_device_auth(
         .filter(|s| {
             !s.is_empty()
                 && s.len() <= 32
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
         })
         .ok_or("Missing or invalid user_code")?
         .to_string();
@@ -2072,8 +2071,14 @@ async fn start_device_auth(
         flow_id,
         user_code,
         verification_url: ver_parsed.to_string(),
-        expires_in: val.get("expires_in").and_then(|v| v.as_u64()).unwrap_or(600),
-        interval_sec: val.get("interval_sec").and_then(|v| v.as_u64()).unwrap_or(3),
+        expires_in: val
+            .get("expires_in")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(600),
+        interval_sec: val
+            .get("interval_sec")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(3),
     })
 }
 
@@ -2223,7 +2228,13 @@ async fn list_worktrees(
     workspace: String,
 ) -> Result<Vec<WorktreeInfo>, String> {
     let canon = state.ensure_allowed_workspace(&workspace).await?;
-    let allowed: Vec<PathBuf> = state.allowed_workspaces.read().await.iter().cloned().collect();
+    let allowed: Vec<PathBuf> = state
+        .allowed_workspaces
+        .read()
+        .await
+        .iter()
+        .cloned()
+        .collect();
     wt_list(&canon, &allowed).await.map_err(|e| e.to_string())
 }
 
@@ -2237,7 +2248,13 @@ async fn create_worktree_session(
     model: Option<String>,
 ) -> Result<SessionSummary, String> {
     let canon = state.ensure_allowed_workspace(&workspace).await?;
-    let allowed: Vec<PathBuf> = state.allowed_workspaces.read().await.iter().cloned().collect();
+    let allowed: Vec<PathBuf> = state
+        .allowed_workspaces
+        .read()
+        .await
+        .iter()
+        .cloned()
+        .collect();
     let wt = wt_create(&canon, &allowed, slug.trim(), base_ref.as_deref())
         .await
         .map_err(|e| e.to_string())?;
@@ -2303,21 +2320,30 @@ async fn remove_worktree(
     let clean_slug = slug.trim();
     tokion_code_core::worktree::validate_slug(clean_slug).map_err(|e| e.to_string())?;
     let canon = state.ensure_allowed_workspace(&workspace).await?;
-    let allowed: Vec<PathBuf> = state.allowed_workspaces.read().await.iter().cloned().collect();
+    let allowed: Vec<PathBuf> = state
+        .allowed_workspaces
+        .read()
+        .await
+        .iter()
+        .cloned()
+        .collect();
     let wt_root = std::fs::canonicalize(canon.join(".tokion-worktrees"))
         .map_err(|_| "worktree directory not found".to_string())?;
     if !wt_root.starts_with(&canon) {
         return Err("worktree root escapes workspace".into());
     }
     let target_raw = wt_root.join(clean_slug);
-    let meta = std::fs::symlink_metadata(&target_raw)
-        .map_err(|_| "worktree not found".to_string())?;
+    let meta =
+        std::fs::symlink_metadata(&target_raw).map_err(|_| "worktree not found".to_string())?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err("worktree path is not a regular directory".into());
     }
-    let canon_wt = std::fs::canonicalize(&target_raw)
-        .map_err(|_| "worktree path inaccessible".to_string())?;
-    if canon_wt != target_raw || canon_wt.parent() != Some(wt_root.as_path()) || !canon_wt.starts_with(&wt_root) {
+    let canon_wt =
+        std::fs::canonicalize(&target_raw).map_err(|_| "worktree path inaccessible".to_string())?;
+    if canon_wt != target_raw
+        || canon_wt.parent() != Some(wt_root.as_path())
+        || !canon_wt.starts_with(&wt_root)
+    {
         return Err("worktree path escapes workspace".into());
     }
     // Check dirty guard BEFORE canceling active agent handles.
@@ -2550,10 +2576,309 @@ async fn get_workspace_diff(
         diff_str.truncate(end);
         diff_str.push_str("\n…[diff truncated]");
     }
+    let status_ok = status.status.success();
+    let diff_ok = diff.status.success();
+    if !status_ok {
+        let stderr = String::from_utf8_lossy(&status.stderr).trim().to_string();
+        return Err(format!("git status failed: {stderr}"));
+    }
+    if !diff_ok {
+        let stderr = String::from_utf8_lossy(&diff.stderr).trim().to_string();
+        return Err(format!("git diff failed: {stderr}"));
+    }
+    let mut diff_str = String::from_utf8_lossy(&diff.stdout).to_string();
+    if diff_str.len() > MAX_DIFF_BYTES {
+        let mut end = MAX_DIFF_BYTES;
+        while end > 0 && !diff_str.is_char_boundary(end) {
+            end -= 1;
+        }
+        diff_str.truncate(end);
+        diff_str.push_str("\n…[diff truncated]");
+    }
     Ok(DiffResult {
         status: String::from_utf8_lossy(&status.stdout).to_string(),
         diff: diff_str,
     })
+}
+
+const MAX_PATCH_BYTES: usize = 256 * 1024;
+const GIT_APPLY_TIMEOUT: Duration = Duration::from_secs(10);
+const DIFF_TRUNCATED_MARKER: &str = "…[diff truncated]";
+
+fn validate_rel_patch_path(workspace: &Path, raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed == "/dev/null" {
+        return Err("New/deleted file patches are not supported via hunk apply".into());
+    }
+    let clean = trimmed
+        .strip_prefix("a/")
+        .or_else(|| trimmed.strip_prefix("b/"))
+        .unwrap_or(trimmed);
+    if clean.is_empty()
+        || clean.starts_with('/')
+        || clean.starts_with('\\')
+        || clean.contains('\0')
+        || (clean.len() >= 2 && clean.as_bytes()[1] == b':')
+    {
+        return Err("Invalid patch path".into());
+    }
+    let rel = Path::new(clean);
+    let mut cur = workspace.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => {
+                if seg.to_string_lossy().eq_ignore_ascii_case(".git") {
+                    return Err("Patching .git internals is forbidden".into());
+                }
+                cur.push(seg);
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err("Refusing to patch through symlink path".into());
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(format!("Failed inspecting patch path: {e}")),
+                }
+            }
+            Component::CurDir => {}
+            _ => return Err("Patch path traversal is forbidden".into()),
+        }
+    }
+    if let Some(parent) = cur.parent() {
+        if parent.exists() {
+            let canon_parent =
+                std::fs::canonicalize(parent).map_err(|e| format!("Invalid patch parent: {e}"))?;
+            if !canon_parent.starts_with(workspace) {
+                return Err("Patch path escapes workspace".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn split_diff_git_paths(rest: &str) -> Result<(&str, &str), String> {
+    let trimmed = rest.trim();
+    // Handle filenames with spaces by splitting on " b/" when prefixed with "a/".
+    if let Some(after_a) = trimmed.strip_prefix("a/") {
+        if let Some(idx) = after_a.find(" b/") {
+            let old_path = &trimmed[..idx + 2];
+            let new_path = &trimmed[idx + 3..];
+            if !old_path.is_empty() && !new_path.is_empty() {
+                return Ok((old_path, new_path));
+            }
+        }
+    }
+    Err("Malformed diff --git header".into())
+}
+
+pub fn validate_single_file_patch(workspace: &Path, patch: &str) -> Result<(), String> {
+    if patch.trim().is_empty() {
+        return Err("Patch cannot be empty".into());
+    }
+    if patch.len() > MAX_PATCH_BYTES {
+        return Err("Patch exceeds maximum size (256 KiB)".into());
+    }
+    if patch.contains('\0') {
+        return Err("Patch contains NUL bytes".into());
+    }
+    if patch.contains(DIFF_TRUNCATED_MARKER) {
+        return Err("Cannot apply a truncated diff hunk".into());
+    }
+    let canon_ws =
+        std::fs::canonicalize(workspace).map_err(|e| format!("Invalid workspace path: {e}"))?;
+
+    let mut diff_headers = 0usize;
+    let mut hunk_headers = 0usize;
+    let mut old_headers = 0usize;
+    let mut new_headers = 0usize;
+    let mut in_hunk = false;
+    let mut git_old: Option<String> = None;
+    let mut git_new: Option<String> = None;
+
+    for line in patch.lines() {
+        if in_hunk {
+            // Inside a hunk body, allow content lines starting with '+', '-', ' ', or '\' only;
+            // new diff/hunk boundaries must be parsed strictly.
+            if line.starts_with("diff --git ") {
+                return Err("Patch must target exactly one file".into());
+            }
+            if line.starts_with("@@ ") {
+                hunk_headers += 1;
+            } else if !line.starts_with('+')
+                && !line.starts_with('-')
+                && !line.starts_with(' ')
+                && !line.starts_with('\\')
+                && !line.is_empty()
+            {
+                return Err("Unexpected line inside hunk body".into());
+            }
+            continue;
+        }
+
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            diff_headers += 1;
+            let (old_p, new_p) = split_diff_git_paths(rest)?;
+            validate_rel_patch_path(&canon_ws, old_p)?;
+            validate_rel_patch_path(&canon_ws, new_p)?;
+            git_old = Some(old_p.to_string());
+            git_new = Some(new_p.to_string());
+        } else if line.starts_with("@@ ") {
+            in_hunk = true;
+            hunk_headers += 1;
+        } else if let Some(rest) = line.strip_prefix("--- ") {
+            old_headers += 1;
+            validate_rel_patch_path(&canon_ws, rest)?;
+            if let Some(ref expected) = git_old {
+                if rest.trim() != expected {
+                    return Err("Patch --- header does not match diff --git header".into());
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("+++ ") {
+            new_headers += 1;
+            validate_rel_patch_path(&canon_ws, rest)?;
+            if let Some(ref expected) = git_new {
+                if rest.trim() != expected {
+                    return Err("Patch +++ header does not match diff --git header".into());
+                }
+            }
+        } else if line.starts_with("GIT binary patch")
+            || line.starts_with("rename from ")
+            || line.starts_with("rename to ")
+            || line.starts_with("copy from ")
+            || line.starts_with("copy to ")
+            || line.starts_with("new file mode ")
+            || line.starts_with("deleted file mode ")
+            || line.starts_with("old mode ")
+            || line.starts_with("new mode ")
+        {
+            return Err("Unsupported patch directive for hunk apply".into());
+        }
+    }
+
+    if diff_headers != 1 {
+        return Err("Patch must target exactly one file".into());
+    }
+    if old_headers != 1 || new_headers != 1 {
+        return Err("Patch must include exactly one --- and +++ header".into());
+    }
+    if hunk_headers != 1 {
+        return Err("Patch must contain exactly one hunk".into());
+    }
+    Ok(())
+}
+
+pub async fn apply_diff_hunk_impl(
+    workspace: &Path,
+    patch: &str,
+    action: &str,
+) -> Result<(), String> {
+    if !matches!(action, "stage" | "revert") {
+        return Err("Hunk action must be 'stage' or 'revert'".into());
+    }
+    validate_single_file_patch(workspace, patch)?;
+
+    let mut args = vec![
+        "-C",
+        workspace.to_str().ok_or("Invalid UTF-8 workspace path")?,
+        "apply",
+    ];
+    if action == "stage" {
+        args.push("--cached");
+    } else {
+        args.push("-R");
+    }
+    args.push("-");
+
+    let mut child = tokio::process::Command::new("git")
+        .args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("Failed running git apply: {e}"))?;
+
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "Failed opening git apply stdin".to_string())?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Failed opening git apply stdout".to_string())?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "Failed opening git apply stderr".to_string())?;
+    let payload = if patch.ends_with('\n') {
+        patch.as_bytes().to_vec()
+    } else {
+        let mut b = patch.as_bytes().to_vec();
+        b.push(b'\n');
+        b
+    };
+
+    let io_res = tokio::time::timeout(GIT_APPLY_TIMEOUT, async move {
+        let write_fut = async move {
+            use tokio::io::AsyncWriteExt;
+            stdin.write_all(&payload).await?;
+            stdin.shutdown().await?;
+            Ok::<(), std::io::Error>(())
+        };
+        let out_fut = async move {
+            let mut buf = Vec::new();
+            stdout.read_to_end(&mut buf).await?;
+            Ok::<Vec<u8>, std::io::Error>(buf)
+        };
+        let err_fut = async move {
+            let mut buf = Vec::new();
+            stderr.read_to_end(&mut buf).await?;
+            Ok::<Vec<u8>, std::io::Error>(buf)
+        };
+        let (wr, _, er) = tokio::join!(write_fut, out_fut, err_fut);
+        let status = child.wait().await?;
+        Ok::<_, std::io::Error>((wr, er, status))
+    })
+    .await;
+
+    let (wr, er, status) = match io_res {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => return Err(format!("git apply failed: {e}")),
+        Err(_) => return Err("git apply timed out".into()),
+    };
+    if !status.success() {
+        let err_bytes = er.unwrap_or_default();
+        let stderr_txt = String::from_utf8_lossy(&err_bytes).trim().to_string();
+        return Err(if stderr_txt.is_empty() {
+            format!("git apply exited with {status}")
+        } else {
+            stderr_txt
+        });
+    }
+    if let Err(e) = wr {
+        return Err(format!("Failed writing patch to git: {e}"));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn apply_diff_hunk(
+    state: State<'_, Arc<DesktopState>>,
+    workspace: String,
+    patch: String,
+    action: String,
+) -> Result<DiffResult, String> {
+    let canon = state.ensure_allowed_workspace(&workspace).await?;
+    apply_diff_hunk_impl(&canon, &patch, &action).await?;
+    Ok(
+        get_workspace_diff(state, canon.to_string_lossy().to_string())
+            .await
+            .unwrap_or(DiffResult {
+                status: String::new(),
+                diff: String::new(),
+            }),
+    )
 }
 
 #[tauri::command]
@@ -2673,6 +2998,7 @@ pub fn run() {
             remove_worktree,
             get_workspace_context,
             get_workspace_diff,
+            apply_diff_hunk,
             check_release_update,
             resolve_approval,
         ])
@@ -2845,13 +3171,125 @@ mod tests {
 
     #[test]
     fn device_auth_helpers_reject_unsafe_urls_and_presets() {
-        assert_eq!(provider_origin(&ProviderPreset::Apirf).unwrap(), "https://apirf.ru");
-        assert_eq!(provider_origin(&ProviderPreset::Tokion).unwrap(), "https://tokion.io");
+        assert_eq!(
+            provider_origin(&ProviderPreset::Apirf).unwrap(),
+            "https://apirf.ru"
+        );
+        assert_eq!(
+            provider_origin(&ProviderPreset::Tokion).unwrap(),
+            "https://tokion.io"
+        );
         assert!(provider_origin(&ProviderPreset::Ollama).is_err());
         assert!(provider_origin(&ProviderPreset::Custom).is_err());
-        assert!(validate_external_https_url("https://apirf.ru/code/connect?code=AB12-CD34").is_ok());
+        assert!(
+            validate_external_https_url("https://apirf.ru/code/connect?code=AB12-CD34").is_ok()
+        );
         assert!(validate_external_https_url("http://apirf.ru/").is_err());
         assert!(validate_external_https_url("javascript:alert(1)").is_err());
         assert!(validate_external_https_url("file:///etc/passwd").is_err());
+    }
+
+    #[tokio::test]
+    async fn apply_diff_hunk_validates_and_stages_or_reverts_cleanly() {
+        let ws = tempfile::tempdir().unwrap();
+        let ws_path = ws.path();
+
+        let bad_traversal =
+            "diff --git a/../evil b/../evil\n--- a/../evil\n+++ b/../evil\n@@ -1 +1 @@\n-a\n+b\n";
+        assert!(validate_single_file_patch(ws_path, bad_traversal).is_err());
+
+        let bad_multi = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-1\n+2\ndiff --git a/b.txt b/b.txt\n--- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-1\n+2\n";
+        assert!(validate_single_file_patch(ws_path, bad_multi).is_err());
+
+        let bad_truncated = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-1\n+2\n…[diff truncated]\n";
+        assert!(validate_single_file_patch(ws_path, bad_truncated).is_err());
+
+        let bad_git = "diff --git a/.GIT/config b/.GIT/config\n--- a/.GIT/config\n+++ b/.GIT/config\n@@ -1 +1 @@\n-1\n+2\n";
+        assert!(validate_single_file_patch(ws_path, bad_git).is_err());
+
+        let bad_rename = "diff --git a/a.txt b/b.txt\nrename from a.txt\nrename to b.txt\n--- a/a.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-1\n+2\n";
+        assert!(validate_single_file_patch(ws_path, bad_rename).is_err());
+
+        let ok_body_dashes = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n---- removed\n++++ added\n";
+        assert!(validate_single_file_patch(ws_path, ok_body_dashes).is_ok());
+
+        let run_git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .arg("-C")
+                .arg(ws_path)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        run_git(&["init"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test"]);
+        let orig = (1..=20)
+            .map(|i| format!("line{i}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(ws_path.join("hello.txt"), &orig).unwrap();
+        run_git(&["add", "hello.txt"]);
+        run_git(&["commit", "-m", "init"]);
+
+        let modified = orig
+            .replace("line2\n", "line2-mod\n")
+            .replace("line18\n", "line18-mod\n");
+        std::fs::write(ws_path.join("hello.txt"), &modified).unwrap();
+        let diff_out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(ws_path)
+            .args(["diff", "hello.txt"])
+            .output()
+            .unwrap();
+        let full_diff = String::from_utf8(diff_out.stdout).unwrap();
+        // Multi-hunk patch must be rejected by single-hunk validator.
+        assert!(validate_single_file_patch(ws_path, &full_diff).is_err());
+
+        // Extract only the FIRST hunk with headers and stage it independently.
+        let mut header = Vec::new();
+        let mut hunk1 = Vec::new();
+        let mut hunk_seen = 0;
+        for line in full_diff.lines() {
+            if line.starts_with("@@ ") {
+                hunk_seen += 1;
+                if hunk_seen == 2 {
+                    break;
+                }
+            }
+            if hunk_seen == 0 {
+                header.push(line);
+            } else {
+                hunk1.push(line);
+            }
+        }
+        let patch1 = [header, hunk1].concat().join("\n") + "\n";
+        assert!(validate_single_file_patch(ws_path, &patch1).is_ok());
+
+        apply_diff_hunk_impl(ws_path, &patch1, "stage")
+            .await
+            .unwrap();
+        let staged_txt = String::from_utf8(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(ws_path)
+                .args(["show", ":hello.txt"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        assert!(staged_txt.contains("line2-mod\n"));
+        assert!(!staged_txt.contains("line18-mod\n"));
+
+        // Revert first hunk from working tree leaves line18-mod intact.
+        apply_diff_hunk_impl(ws_path, &patch1, "revert")
+            .await
+            .unwrap();
+        let wt_txt = std::fs::read_to_string(ws_path.join("hello.txt")).unwrap();
+        assert!(!wt_txt.contains("line2-mod\n"));
+        assert!(wt_txt.contains("line18-mod\n"));
     }
 }

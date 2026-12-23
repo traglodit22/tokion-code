@@ -204,6 +204,18 @@ const EN = {
   term_restart: "Restart",
   term_exited: "[shell exited]",
   mcp_secret_required: "Please enter a token or connection URL first.",
+  agents: "Agents",
+  agents_title: "Worktree Agents Dashboard",
+  agents_empty: "No sessions yet. Launch a parallel worktree task above to start.",
+  launch_wt_prompt: "Initial task prompt (optional)",
+  launch_wt_btn: "Launch",
+  stage_hunk: "Stage",
+  revert_hunk: "Revert",
+  confirm_revert_hunk: "Revert this hunk from the working tree? This discards those lines.",
+  confirm: "Confirm",
+  diff_truncated_warn: "Diff truncated — hunk actions are disabled for incomplete patches.",
+  stop_agent_first: "Stop the active agent before removing its worktree.",
+  open_chat: "Open",
 } as const;
 
 export type I18nKey = keyof typeof EN;
@@ -412,6 +424,18 @@ const RU: Record<I18nKey, string> = {
   term_restart: "Перезапуск",
   term_exited: "[оболочка завершена]",
   mcp_secret_required: "Сначала введите токен или строку подключения.",
+  agents: "Агенты",
+  agents_title: "Панель параллельных агентов (Worktrees)",
+  agents_empty: "Сессий пока нет. Запустите параллельную задачу в worktree выше.",
+  launch_wt_prompt: "Начальный промпт (необязательно)",
+  launch_wt_btn: "Запустить",
+  stage_hunk: "В индекс",
+  revert_hunk: "Откатить",
+  confirm_revert_hunk: "Откатить этот блок (hunk) из рабочей директории? Изменения будут потеряны.",
+  confirm: "Подтвердить",
+  diff_truncated_warn: "Diff обрезан — действия над блоками отключены для неполного патча.",
+  stop_agent_first: "Сначала остановите активного агента перед удалением worktree.",
+  open_chat: "Открыть",
 };
 
 export function t(lang: UiLanguage, key: I18nKey): string {

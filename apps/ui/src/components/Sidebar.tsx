@@ -60,6 +60,7 @@ export function Sidebar({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editTitle, setEditTitle] = useState("");
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [confirmForceWtSlug, setConfirmForceWtSlug] = useState<string | null>(null);
   const [showWtForm, setShowWtForm] = useState(false);
   const [wtSlug, setWtSlug] = useState("");
   const [wtErr, setWtErr] = useState("");
@@ -313,30 +314,59 @@ export function Sidebar({
                           <>
                             <span className="dd-badge">wt:{s.worktree_slug}</span>
                             {onRemoveWorktree && (
-                              <button
-                                type="button"
-                                className="tiny-confirm-btn danger"
-                                title={t(lang, "worktree_remove")}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  const slug = s.worktree_slug!;
-                                  void onRemoveWorktree(slug, false).catch((err) => {
-                                    const msg = err instanceof Error ? err.message : String(err);
-                                    if (/uncommitted|dirty/i.test(msg)) {
-                                      const promptText = `${slug}: ${t(lang, "worktree_confirm_force")}`;
-                                      if (window.confirm(promptText)) {
-                                        void onRemoveWorktree(slug, true).catch((err2) => {
-                                          window.alert(err2 instanceof Error ? err2.message : String(err2));
+                              confirmForceWtSlug === s.worktree_slug ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    className="tiny-confirm-btn danger"
+                                    title={t(lang, "worktree_confirm_force")}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      const slug = s.worktree_slug!;
+                                      setWtErr("");
+                                      void onRemoveWorktree(slug, true)
+                                        .then(() => setConfirmForceWtSlug(null))
+                                        .catch((err2) => {
+                                          setWtErr(err2 instanceof Error ? err2.message : String(err2));
+                                          setConfirmForceWtSlug(null);
                                         });
+                                    }}
+                                  >
+                                    {t(lang, "confirm")}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="tiny-confirm-btn"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setConfirmForceWtSlug(null);
+                                    }}
+                                  >
+                                    {t(lang, "cancel")}
+                                  </button>
+                                </>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="tiny-confirm-btn danger"
+                                  title={wtErr || t(lang, "worktree_remove")}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    const slug = s.worktree_slug!;
+                                    setWtErr("");
+                                    void onRemoveWorktree(slug, false).catch((err) => {
+                                      const msg = err instanceof Error ? err.message : String(err);
+                                      if (/uncommitted|dirty/i.test(msg)) {
+                                        setConfirmForceWtSlug(slug);
+                                      } else {
+                                        setWtErr(msg);
                                       }
-                                    } else {
-                                      window.alert(msg);
-                                    }
-                                  });
-                                }}
-                              >
-                                ×wt
-                              </button>
+                                    });
+                                  }}
+                                >
+                                  ×wt
+                                </button>
+                              )
                             )}
                           </>
                         )}

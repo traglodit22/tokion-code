@@ -23,7 +23,7 @@ export type SettingsTab =
   | "memory"
   | "remote"
   | "updates";
-export type CenterView = "chat" | "file" | "diff" | "terminal";
+export type CenterView = "chat" | "file" | "diff" | "terminal" | "agents";
 export type SidebarTab = "sessions" | "explorer";
 
 export interface ImageAttachment {

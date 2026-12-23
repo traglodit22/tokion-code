@@ -53,7 +53,13 @@ impl PtyManager {
         Self::default()
     }
 
-    pub fn spawn(&self, app: AppHandle, cwd: &Path, cols: u16, rows: u16) -> Result<String, String> {
+    pub fn spawn(
+        &self,
+        app: AppHandle,
+        cwd: &Path,
+        cols: u16,
+        rows: u16,
+    ) -> Result<String, String> {
         {
             let guard = self
                 .sessions

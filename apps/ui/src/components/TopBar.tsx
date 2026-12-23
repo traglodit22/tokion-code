@@ -25,6 +25,7 @@ interface TopBarProps {
   openFileName: string | null;
   gitBranch: string | null;
   changedCount: number;
+  agentsBadgeCount?: number;
   inputTokens: number;
   outputTokens: number;
   inspectorOpen: boolean;
@@ -55,6 +56,7 @@ export function TopBar({
   openFileName,
   gitBranch,
   changedCount,
+  agentsBadgeCount = 0,
   inputTokens,
   outputTokens,
   inspectorOpen,
@@ -183,6 +185,16 @@ export function TopBar({
           >
             <TerminalSquare size={13} />
             <span>{t(lang, "terminal")}</span>
+          </button>
+
+          <button
+            type="button"
+            className={`view-tab ${view === "agents" ? "active" : ""}`}
+            onClick={() => onChangeView("agents")}
+          >
+            <GitBranch size={13} />
+            <span>{t(lang, "agents")}</span>
+            {agentsBadgeCount > 0 && <span className="count-badge">{agentsBadgeCount}</span>}
           </button>
         </div>
 
