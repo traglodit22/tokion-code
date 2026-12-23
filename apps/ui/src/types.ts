@@ -11,6 +11,12 @@ export type SessionStatus =
   | "canceled";
 
 export type ProviderPreset = "apirf" | "tokion" | "custom";
+export type UiLanguage = "en" | "ru";
+export type UiTheme = "obsidian" | "midnight" | "light";
+export type UiDensity = "comfortable" | "compact";
+export type SettingsTab = "general" | "provider" | "agent" | "updates";
+export type CenterView = "chat" | "file" | "diff";
+export type SidebarTab = "sessions" | "explorer";
 
 export interface ApprovalRequest {
   id: string;
@@ -100,6 +106,13 @@ export interface AppConfigPublic {
   lsp_enabled: boolean;
   thinking_budget: number | null;
   last_workspace: string;
+  recent_workspaces: string[];
+  ui_language: UiLanguage;
+  ui_theme: UiTheme;
+  ui_font_size: number;
+  ui_density: UiDensity;
+  auto_check_updates: boolean;
+  sound_notifications: boolean;
   mcp_servers: McpServerSummary[];
 }
 
@@ -114,7 +127,66 @@ export interface SaveConfigInput {
   approval_policy?: ApprovalPolicy;
   lsp_enabled?: boolean;
   thinking_budget?: number | null;
+  clear_thinking_budget?: boolean;
   last_workspace?: string;
+  ui_language?: UiLanguage;
+  ui_theme?: UiTheme;
+  ui_font_size?: number;
+  ui_density?: UiDensity;
+  auto_check_updates?: boolean;
+  sound_notifications?: boolean;
+}
+
+export interface TestConnectionInput {
+  provider: ProviderPreset;
+  api_key?: string;
+  custom_openai_base_url?: string;
+  custom_anthropic_base_url?: string;
+}
+
+export interface ConnectionTestResult {
+  ok: boolean;
+  latency_ms: number;
+  model_count: number;
+  message: string;
+}
+
+export interface WorkspaceEntry {
+  name: string;
+  rel_path: string;
+  is_dir: boolean;
+  size: number;
+}
+
+export interface WorkspaceFileContent {
+  rel_path: string;
+  content: string;
+  language: string;
+  size: number;
+  truncated: boolean;
+  is_binary: boolean;
+}
+
+export interface InstructionFileInfo {
+  rel_path: string;
+  bytes: number;
+}
+
+export interface WorkspaceContextInfo {
+  git_branch: string | null;
+  instruction_files: InstructionFileInfo[];
+  lsp_servers: string[];
+  mcp_count: number;
+}
+
+export interface UpdateCheckResult {
+  current_version: string;
+  latest_version: string;
+  has_update: boolean;
+  release_url: string;
+  notes: string;
+  published_at: string | null;
+  platform: string;
 }
 
 export interface DiffResult {

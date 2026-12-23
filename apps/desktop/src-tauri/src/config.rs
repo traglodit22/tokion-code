@@ -10,6 +10,8 @@ use tokion_code_core::provider::ProviderConfig;
 use tokion_code_protocol::{ApprovalPolicy, DeviceKeypair, McpServerConfig};
 use uuid::Uuid;
 
+const MAX_RECENT_WORKSPACES: usize = 10;
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderPreset {
@@ -61,6 +63,20 @@ pub struct DesktopConfig {
     pub mcp_servers: Vec<McpServerConfig>,
     #[serde(default)]
     pub last_workspace: String,
+    #[serde(default)]
+    pub recent_workspaces: Vec<String>,
+    #[serde(default = "default_language")]
+    pub ui_language: String,
+    #[serde(default = "default_theme")]
+    pub ui_theme: String,
+    #[serde(default = "default_font_size")]
+    pub ui_font_size: u8,
+    #[serde(default = "default_density")]
+    pub ui_density: String,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub sound_notifications: bool,
     /// Preserves CLI daemon fields (`local_auth_token`, `paired_devices`, `cron_jobs`, etc.).
     #[serde(flatten)]
     pub extra: toml::Table,
@@ -72,6 +88,44 @@ fn default_model() -> String {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_language() -> String {
+    "en".to_string()
+}
+
+fn default_theme() -> String {
+    "obsidian".to_string()
+}
+
+fn default_font_size() -> u8 {
+    14
+}
+
+fn default_density() -> String {
+    "comfortable".to_string()
+}
+
+fn normalize_language(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ru" => "ru".to_string(),
+        _ => "en".to_string(),
+    }
+}
+
+fn normalize_theme(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "midnight" => "midnight".to_string(),
+        "light" => "light".to_string(),
+        _ => "obsidian".to_string(),
+    }
+}
+
+fn normalize_density(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "compact" => "compact".to_string(),
+        _ => "comfortable".to_string(),
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -96,6 +150,13 @@ pub struct AppConfigPublic {
     pub lsp_enabled: bool,
     pub thinking_budget: Option<u32>,
     pub last_workspace: String,
+    pub recent_workspaces: Vec<String>,
+    pub ui_language: String,
+    pub ui_theme: String,
+    pub ui_font_size: u8,
+    pub ui_density: String,
+    pub auto_check_updates: bool,
+    pub sound_notifications: bool,
     pub mcp_servers: Vec<McpServerSummary>,
 }
 
@@ -119,7 +180,21 @@ pub struct SaveConfigInput {
     #[serde(default)]
     pub thinking_budget: Option<u32>,
     #[serde(default)]
+    pub clear_thinking_budget: bool,
+    #[serde(default)]
     pub last_workspace: Option<String>,
+    #[serde(default)]
+    pub ui_language: Option<String>,
+    #[serde(default)]
+    pub ui_theme: Option<String>,
+    #[serde(default)]
+    pub ui_font_size: Option<u8>,
+    #[serde(default)]
+    pub ui_density: Option<String>,
+    #[serde(default)]
+    pub auto_check_updates: Option<bool>,
+    #[serde(default)]
+    pub sound_notifications: Option<bool>,
 }
 
 impl DesktopConfig {
@@ -149,6 +224,13 @@ impl DesktopConfig {
             thinking_budget: None,
             mcp_servers: Vec::new(),
             last_workspace: String::new(),
+            recent_workspaces: Vec::new(),
+            ui_language: default_language(),
+            ui_theme: default_theme(),
+            ui_font_size: default_font_size(),
+            ui_density: default_density(),
+            auto_check_updates: true,
+            sound_notifications: false,
             extra,
         }
     }
@@ -214,8 +296,19 @@ impl DesktopConfig {
         }
     }
 
-    /// Returns `true` when provider, base URLs, API key, approval policy, or LSP setting changed
-    /// (caller should invalidate running agent handles so new safety settings apply immediately).
+    fn record_recent_workspace(&mut self, ws: &str) {
+        let trimmed = ws.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.recent_workspaces.retain(|w| w != trimmed);
+        self.recent_workspaces.insert(0, trimmed.to_string());
+        self.recent_workspaces.truncate(MAX_RECENT_WORKSPACES);
+    }
+
+    /// Returns `true` when provider, base URLs, API key, approval policy, LSP, or thinking budget
+    /// changed (caller should invalidate running agent handles so new settings apply immediately).
+    /// UI-only preferences never interrupt active sessions.
     pub fn apply_update(&mut self, input: SaveConfigInput) -> bool {
         let prev_provider = self.provider.clone();
         let prev_oai = self.custom_openai_base_url.clone();
@@ -223,6 +316,7 @@ impl DesktopConfig {
         let prev_key = self.api_key.clone();
         let prev_policy = self.approval_policy;
         let prev_lsp = self.lsp_enabled;
+        let prev_thinking = self.thinking_budget;
 
         let new_oai = input
             .custom_openai_base_url
@@ -268,17 +362,42 @@ impl DesktopConfig {
         if let Some(l) = input.lsp_enabled {
             self.lsp_enabled = l;
         }
-        if input.thinking_budget.is_some() {
+        if input.clear_thinking_budget {
+            self.thinking_budget = None;
+        } else if input.thinking_budget.is_some() {
             self.thinking_budget = input.thinking_budget;
         }
         if let Some(ws) = input.last_workspace {
-            self.last_workspace = ws.trim().to_string();
+            let trimmed = ws.trim().to_string();
+            if !trimmed.is_empty() {
+                self.record_recent_workspace(&trimmed);
+            }
+            self.last_workspace = trimmed;
+        }
+        if let Some(lang) = input.ui_language {
+            self.ui_language = normalize_language(&lang);
+        }
+        if let Some(theme) = input.ui_theme {
+            self.ui_theme = normalize_theme(&theme);
+        }
+        if let Some(size) = input.ui_font_size {
+            self.ui_font_size = size.clamp(12, 18);
+        }
+        if let Some(density) = input.ui_density {
+            self.ui_density = normalize_density(&density);
+        }
+        if let Some(auto) = input.auto_check_updates {
+            self.auto_check_updates = auto;
+        }
+        if let Some(sound) = input.sound_notifications {
+            self.sound_notifications = sound;
         }
 
         provider_or_origin_changed
             || self.api_key != prev_key
             || self.approval_policy != prev_policy
             || self.lsp_enabled != prev_lsp
+            || self.thinking_budget != prev_thinking
     }
 
     pub fn to_public(&self) -> AppConfigPublic {
@@ -302,6 +421,11 @@ impl DesktopConfig {
                 }
             })
             .collect();
+        let mut recent = self.recent_workspaces.clone();
+        if !self.last_workspace.trim().is_empty() && !recent.contains(&self.last_workspace) {
+            recent.insert(0, self.last_workspace.clone());
+            recent.truncate(MAX_RECENT_WORKSPACES);
+        }
         AppConfigPublic {
             provider: self.provider.clone(),
             has_api_key: !self.api_key.trim().is_empty(),
@@ -312,6 +436,13 @@ impl DesktopConfig {
             lsp_enabled: self.lsp_enabled,
             thinking_budget: self.thinking_budget,
             last_workspace: self.last_workspace.clone(),
+            recent_workspaces: recent,
+            ui_language: normalize_language(&self.ui_language),
+            ui_theme: normalize_theme(&self.ui_theme),
+            ui_font_size: self.ui_font_size.clamp(12, 18),
+            ui_density: normalize_density(&self.ui_density),
+            auto_check_updates: self.auto_check_updates,
+            sound_notifications: self.sound_notifications,
             mcp_servers,
         }
     }
@@ -366,6 +497,28 @@ fn set_dir_private(_path: &Path) {}
 mod tests {
     use super::*;
 
+    fn empty_update(provider: ProviderPreset) -> SaveConfigInput {
+        SaveConfigInput {
+            provider,
+            api_key: None,
+            clear_api_key: false,
+            custom_openai_base_url: None,
+            custom_anthropic_base_url: None,
+            default_model: None,
+            approval_policy: None,
+            lsp_enabled: None,
+            thinking_budget: None,
+            clear_thinking_budget: false,
+            last_workspace: None,
+            ui_language: None,
+            ui_theme: None,
+            ui_font_size: None,
+            ui_density: None,
+            auto_check_updates: None,
+            sound_notifications: None,
+        }
+    }
+
     #[test]
     fn preserves_unknown_cli_fields_and_redacts_secrets_in_public_dto() {
         let tmp = tempfile::tempdir().unwrap();
@@ -393,20 +546,11 @@ name = "iPhone"
         assert!(!pub_json.contains("sk-live-secret"));
         assert!(!pub_json.contains("super-secret-token"));
 
-        let invalidated = cfg.apply_update(SaveConfigInput {
-            provider: ProviderPreset::Tokion,
-            api_key: None,
-            clear_api_key: false,
-            custom_openai_base_url: None,
-            custom_anthropic_base_url: None,
-            default_model: Some("gpt-6.2-astra".into()),
-            approval_policy: None,
-            lsp_enabled: None,
-            thinking_budget: None,
-            last_workspace: Some("/tmp/ws".into()),
-        });
+        let mut upd = empty_update(ProviderPreset::Tokion);
+        upd.default_model = Some("gpt-6.2-astra".into());
+        upd.last_workspace = Some("/tmp/ws".into());
+        let invalidated = cfg.apply_update(upd);
         assert!(invalidated);
-        // Switching provider without a new key must clear api_key to prevent cross-provider leaks.
         assert!(cfg.api_key.is_empty());
         cfg.save(&path).unwrap();
 
@@ -419,5 +563,45 @@ name = "iPhone"
         let def = DesktopConfig::generate_default();
         assert!(def.extra.get("daemon_secret_key_b64").is_some());
         assert!(def.extra.get("local_auth_token").is_some());
+    }
+
+    #[test]
+    fn ui_prefs_do_not_invalidate_handles_and_dedupes_recent_workspaces() {
+        let mut cfg = DesktopConfig::generate_default();
+        let mut upd = empty_update(ProviderPreset::Apirf);
+        upd.ui_language = Some("ru".into());
+        upd.ui_theme = Some("midnight".into());
+        upd.ui_font_size = Some(22);
+        upd.ui_density = Some("compact".into());
+        upd.auto_check_updates = Some(false);
+        upd.sound_notifications = Some(true);
+        upd.last_workspace = Some("/tmp/alpha".into());
+        assert!(!cfg.apply_update(upd));
+        assert_eq!(cfg.ui_language, "ru");
+        assert_eq!(cfg.ui_theme, "midnight");
+        assert_eq!(cfg.ui_font_size, 18);
+        assert_eq!(cfg.ui_density, "compact");
+        assert!(!cfg.auto_check_updates);
+        assert!(cfg.sound_notifications);
+
+        for name in ["beta", "alpha", "gamma"] {
+            let mut w = empty_update(ProviderPreset::Apirf);
+            w.last_workspace = Some(format!("/tmp/{name}"));
+            assert!(!cfg.apply_update(w));
+        }
+        assert_eq!(
+            cfg.recent_workspaces,
+            vec!["/tmp/gamma", "/tmp/alpha", "/tmp/beta"]
+        );
+
+        let mut t1 = empty_update(ProviderPreset::Apirf);
+        t1.thinking_budget = Some(8192);
+        assert!(cfg.apply_update(t1));
+        assert_eq!(cfg.thinking_budget, Some(8192));
+
+        let mut t2 = empty_update(ProviderPreset::Apirf);
+        t2.clear_thinking_budget = true;
+        assert!(cfg.apply_update(t2));
+        assert_eq!(cfg.thinking_budget, None);
     }
 }

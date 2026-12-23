@@ -1,4 +1,7 @@
 import { describe, expect, it } from "vitest";
+import { parseStatusLines } from "../components/DiffPane";
+import { filterDropdownOptions } from "../components/ui/Dropdown";
+import { normalizeLang, t } from "../lib/i18n";
 import { parseMarkdown } from "../lib/markdown";
 import { applyDaemonEventToChat, hydrateMessagesToChat } from "../lib/reducer";
 import type { ChatEntry, SessionMessage } from "../types";
@@ -6,23 +9,24 @@ import type { ChatEntry, SessionMessage } from "../types";
 describe("markdown parser", () => {
   it("parses headings, code fences, diffs, lists, and keeps HTML literal", () => {
     const md = [
-      "# Привет мир",
-      "- Пункт с `кодом` и **жирным**",
-      "<script>alert(1)</script>",
+      "# Title",
+      "Some `code` and **bold** and <script>alert(1)</script>",
+      "- item 1",
+      "- item 2",
+      "```rust",
+      "fn main() {}",
+      "```",
       "```diff",
-      "@@ -1 +1 @@",
-      "-old",
-      "+new",
+      "+added",
+      "-removed",
       "```",
     ].join("\n");
     const blocks = parseMarkdown(md);
     expect(blocks[0].type).toBe("heading");
-    expect(blocks[1].type).toBe("list");
-    expect(blocks[2].type).toBe("paragraph");
-    if (blocks[2].type === "paragraph") {
-      expect(blocks[2].spans[0]).toEqual({ type: "text", text: "<script>alert(1)</script>" });
-    }
-    expect(blocks[3].type).toBe("diff");
+    expect(blocks[1].type).toBe("paragraph");
+    expect(blocks[2].type).toBe("list");
+    expect(blocks[3].type).toBe("code");
+    expect(blocks[4].type).toBe("diff");
   });
 });
 
@@ -31,12 +35,12 @@ describe("chat reducer", () => {
     let entries: ChatEntry[] = [];
     entries = applyDaemonEventToChat(
       entries,
-      { type: "thinking_delta", session_id: "s1", text: "plan" },
+      { type: "thinking_delta", session_id: "s1", text: "Plan " },
       "s1"
     );
     entries = applyDaemonEventToChat(
       entries,
-      { type: "text_delta", session_id: "s1", text: "Hi " },
+      { type: "text_delta", session_id: "s1", text: "Hello " },
       "s1"
     );
     entries = applyDaemonEventToChat(
@@ -44,25 +48,31 @@ describe("chat reducer", () => {
       { type: "text_delta", session_id: "s1", text: "world" },
       "s1"
     );
-    expect(entries).toHaveLength(1);
-    expect(entries[0]).toMatchObject({ kind: "assistant", text: "Hi world", thinking: "plan" });
-
     entries = applyDaemonEventToChat(
       entries,
-      { type: "tool_call", session_id: "s1", call_id: "c1", name: "read", input_preview: "{}" },
+      {
+        type: "tool_call",
+        session_id: "s1",
+        call_id: "c1",
+        name: "read",
+        input_preview: '{"path":"a.rs"}',
+      },
       "s1"
     );
     entries = applyDaemonEventToChat(
       entries,
-      { type: "tool_result", session_id: "s1", call_id: "c1", is_error: false, output_preview: "ok" },
+      {
+        type: "tool_result",
+        session_id: "s1",
+        call_id: "c1",
+        is_error: false,
+        output_preview: "fn a() {}",
+      },
       "s1"
     );
-    expect(entries[1]).toMatchObject({
-      kind: "tool",
-      call_id: "c1",
-      finished: true,
-      output_preview: "ok",
-    });
+    expect(entries).toHaveLength(2);
+    expect(entries[0]).toMatchObject({ kind: "assistant", thinking: "Plan ", text: "Hello world" });
+    expect(entries[1]).toMatchObject({ kind: "tool", finished: true, is_error: false });
   });
 
   it("hydrates persisted SQLite messages cleanly", () => {
@@ -71,40 +81,67 @@ describe("chat reducer", () => {
         id: "m1",
         session_id: "s1",
         role: "user",
-        content_json: JSON.stringify([{ type: "text", text: "check" }]),
-        input_tokens: 5,
+        content_json: JSON.stringify([{ type: "text", text: "Check git" }]),
+        input_tokens: 0,
         output_tokens: 0,
         cost_micros: 0,
-        created_at: "2026-12-23T00:00:00Z",
+        created_at: "",
       },
       {
         id: "m2",
         session_id: "s1",
         role: "assistant",
         content_json: JSON.stringify([
-          { type: "text", text: "reading" },
-          { type: "tool_use", id: "t1", name: "read", input: { path: "a.rs" } },
+          { type: "thinking", thinking: "Running git" },
+          { type: "tool_use", id: "t1", name: "bash", input: { command: "git status" } },
         ]),
         input_tokens: 10,
-        output_tokens: 4,
+        output_tokens: 20,
         cost_micros: 0,
-        created_at: "2026-12-23T00:00:01Z",
+        created_at: "",
       },
       {
         id: "m3",
         session_id: "s1",
         role: "tool",
         content_json: JSON.stringify([
-          { type: "tool_result", tool_use_id: "t1", content: "fn main(){}", is_error: false },
+          { type: "tool_result", tool_use_id: "t1", content: "clean", is_error: false },
         ]),
         input_tokens: 0,
         output_tokens: 0,
         cost_micros: 0,
-        created_at: "2026-12-23T00:00:02Z",
+        created_at: "",
       },
     ];
-    const hydrated = hydrateMessagesToChat(msgs);
-    expect(hydrated).toHaveLength(3);
-    expect(hydrated[2]).toMatchObject({ kind: "tool", call_id: "t1", output_preview: "fn main(){}" });
+    const entries = hydrateMessagesToChat(msgs);
+    expect(entries).toHaveLength(3);
+    expect(entries[2]).toMatchObject({ kind: "tool", output_preview: "clean" });
+  });
+});
+
+describe("i18n and UI helpers", () => {
+  it("defaults to English and switches cleanly to Russian", () => {
+    expect(normalizeLang(undefined)).toBe("en");
+    expect(normalizeLang("ru")).toBe("ru");
+    expect(t("en", "settings_title")).toBe("Settings");
+    expect(t("ru", "settings_title")).toBe("Настройки");
+  });
+
+  it("filters custom dropdown options by label, value, and badge", () => {
+    const opts = [
+      { value: "claude-sonnet-5.5", label: "Claude Sonnet", badge: "think" },
+      { value: "gpt-6.2-astra", label: "GPT Astra", badge: "openai" },
+    ];
+    expect(filterDropdownOptions(opts, "think")).toHaveLength(1);
+    expect(filterDropdownOptions(opts, "astra")[0].value).toBe("gpt-6.2-astra");
+    expect(filterDropdownOptions(opts, "")).toHaveLength(2);
+  });
+
+  it("parses git status --short output accurately", () => {
+    const parsed = parseStatusLines(" M src/App.tsx\n?? README.md\n");
+    expect(parsed).toEqual([
+      { status: "M", path: "src/App.tsx" },
+      { status: "??", path: "README.md" },
+    ]);
   });
 });

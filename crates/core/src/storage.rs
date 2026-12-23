@@ -454,6 +454,30 @@ impl SessionStore {
             None => Ok(Vec::new()),
         }
     }
+
+    pub fn rename_session(&self, session_id: &str, title: &str) -> Result<bool, String> {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return Err("Session title cannot be empty".into());
+        }
+        let truncated: String = trimmed.chars().take(120).collect();
+        let conn = self.conn.lock().map_err(|_| "sqlite mutex poisoned")?;
+        let changed = conn
+            .execute(
+                "UPDATE sessions SET title = ?1, updated_at = ?2 WHERE id = ?3",
+                params![truncated, Utc::now().to_rfc3339(), session_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(changed > 0)
+    }
+
+    pub fn delete_session(&self, session_id: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|_| "sqlite mutex poisoned")?;
+        let changed = conn
+            .execute("DELETE FROM sessions WHERE id = ?1", params![session_id])
+            .map_err(|e| e.to_string())?;
+        Ok(changed > 0)
+    }
 }
 
 fn usd_to_micros(usd: f64) -> i64 {
@@ -585,5 +609,17 @@ mod tests {
         }];
         store.save_todos("s-1", &todos).unwrap();
         assert_eq!(store.load_todos("s-1").unwrap(), todos);
+
+        assert!(store.rename_session("s-1", "  Renamed session  ").unwrap());
+        assert_eq!(store.list_sessions().unwrap()[0].title, "Renamed session");
+        assert!(store.rename_session("s-1", "   ").is_err());
+        assert!(!store.rename_session("missing", "Valid").unwrap());
+
+        assert!(store.delete_session("s-1").unwrap());
+        assert!(!store.delete_session("s-1").unwrap());
+        assert!(store.list_sessions().unwrap().is_empty());
+        assert!(store.load_messages("s-1").unwrap().is_empty());
+        assert!(store.list_checkpoints("s-1").unwrap().is_empty());
+        assert!(store.load_todos("s-1").unwrap().is_empty());
     }
 }

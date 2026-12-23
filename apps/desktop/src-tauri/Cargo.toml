@@ -1,6 +1,6 @@
 [package]
 name = "tokion-code-desktop"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 description = "Cross-platform Tauri v2 desktop app for Tokion Code"
@@ -21,6 +21,8 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
+tauri-plugin-process = "2"
+tauri-plugin-updater = "2"
 tokio = { version = "1.42", features = ["full"] }
 tokion-code-core = { path = "../../../crates/core" }
 tokion-code-protocol = { path = "../../../crates/protocol" }

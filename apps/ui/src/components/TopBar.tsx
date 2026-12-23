@@ -1,41 +1,88 @@
-import { GitCompare, Menu, MessageSquare } from "lucide-react";
-import type { AgentMode, ModelInfo } from "../types";
+import { useMemo } from "react";
+import {
+  Download,
+  FileCode2,
+  GitBranch,
+  GitCompare,
+  Menu,
+  MessageSquare,
+  PanelRight,
+  X,
+} from "lucide-react";
+import { t } from "../lib/i18n";
+import type { AgentMode, CenterView, ModelInfo, UiLanguage } from "../types";
+import { Dropdown, type DropdownOption } from "./ui/Dropdown";
 
 interface TopBarProps {
+  lang: UiLanguage;
   mode: AgentMode;
   model: string;
   models: ModelInfo[];
-  view: "chat" | "diff";
+  view: CenterView;
+  openFileName: string | null;
+  gitBranch: string | null;
+  changedCount: number;
   inputTokens: number;
   outputTokens: number;
-  cachedTokens: number;
-  transportKind: "tauri" | "web";
+  inspectorOpen: boolean;
+  updateVersion: string | null;
   onToggleSidebar: () => void;
+  onToggleInspector: () => void;
   onChangeMode: (m: AgentMode) => void;
   onChangeModel: (m: string) => void;
-  onChangeView: (v: "chat" | "diff") => void;
+  onChangeView: (v: CenterView) => void;
+  onCloseFile: () => void;
+  onOpenUpdates: () => void;
+}
+
+function fmtTok(n: number): string {
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
+  return String(n);
 }
 
 export function TopBar({
+  lang,
   mode,
   model,
   models,
   view,
+  openFileName,
+  gitBranch,
+  changedCount,
   inputTokens,
   outputTokens,
-  cachedTokens,
-  transportKind,
+  inspectorOpen,
+  updateVersion,
   onToggleSidebar,
+  onToggleInspector,
   onChangeMode,
   onChangeModel,
   onChangeView,
+  onCloseFile,
+  onOpenUpdates,
 }: TopBarProps) {
+  const modelOptions: DropdownOption[] = useMemo(() => {
+    const map = new Map<string, DropdownOption>();
+    for (const m of models) {
+      map.set(m.id, {
+        value: m.id,
+        label: m.id,
+        badge: m.supports_thinking ? "think" : m.provider,
+        description: m.context_window ? `${Math.round(m.context_window / 1000)}k ctx` : undefined,
+      });
+    }
+    if (model && !map.has(model)) {
+      map.set(model, { value: model, label: model, badge: "current" });
+    }
+    return Array.from(map.values());
+  }, [models, model]);
+
   return (
     <header className="topbar">
       <div className="topbar-left">
         <button
           type="button"
-          className="btn-ghost btn-icon sidebar-toggle"
+          className="icon-btn sidebar-toggle"
           onClick={onToggleSidebar}
           aria-label="Toggle sidebar"
         >
@@ -50,49 +97,101 @@ export function TopBar({
               className={`mode-btn ${m} ${mode === m ? "active" : ""}`}
               onClick={() => onChangeMode(m)}
             >
-              {m.toUpperCase()}
+              {t(lang, m)}
             </button>
           ))}
         </div>
 
-        <select
-          className="select-input"
-          value={model}
-          onChange={(e) => onChangeModel(e.target.value)}
-          aria-label="Select model"
-        >
-          {models.length === 0 && <option value={model}>{model}</option>}
-          {models.map((m) => (
-            <option key={m.id} value={m.id}>
-              {m.id}
-            </option>
-          ))}
-        </select>
+        <div className="topbar-model-wrap">
+          <Dropdown
+            value={model}
+            options={modelOptions}
+            onChange={onChangeModel}
+            searchable
+            allowCustom
+            compact
+            searchPlaceholder={t(lang, "search_models")}
+            customLabel={t(lang, "custom_model")}
+            ariaLabel={t(lang, "select_model")}
+          />
+        </div>
+
+        {gitBranch && (
+          <span className="pill pill-branch" title={gitBranch}>
+            <GitBranch size={11} />
+            {gitBranch}
+          </span>
+        )}
       </div>
 
       <div className="topbar-right">
-        <button
-          type="button"
-          className="btn-ghost"
-          onClick={() => onChangeView("chat")}
-          style={view === "chat" ? { borderColor: "#d9a05f" } : undefined}
-        >
-          <MessageSquare size={13} />
-          Chat
-        </button>
-        <button
-          type="button"
-          className="btn-ghost"
-          onClick={() => onChangeView("diff")}
-          style={view === "diff" ? { borderColor: "#d9a05f" } : undefined}
-        >
-          <GitCompare size={13} />
-          Diff
-        </button>
-        <span className="pill">
-          tok {inputTokens}/{outputTokens}/{cachedTokens}
+        <div className="view-tabs">
+          <button
+            type="button"
+            className={`view-tab ${view === "chat" ? "active" : ""}`}
+            onClick={() => onChangeView("chat")}
+          >
+            <MessageSquare size={13} />
+            <span>{t(lang, "chat")}</span>
+          </button>
+
+          {openFileName && (
+            <div className={`view-tab file-tab ${view === "file" ? "active" : ""}`}>
+              <button
+                type="button"
+                className="file-tab-main"
+                onClick={() => onChangeView("file")}
+                title={openFileName}
+              >
+                <FileCode2 size={13} />
+                <span>{openFileName.split("/").pop()}</span>
+              </button>
+              <button
+                type="button"
+                className="file-tab-close"
+                aria-label={t(lang, "close")}
+                onClick={onCloseFile}
+              >
+                <X size={11} />
+              </button>
+            </div>
+          )}
+
+          <button
+            type="button"
+            className={`view-tab ${view === "diff" ? "active" : ""}`}
+            onClick={() => onChangeView("diff")}
+          >
+            <GitCompare size={13} />
+            <span>{t(lang, "diff")}</span>
+            {changedCount > 0 && <span className="count-badge">{changedCount}</span>}
+          </button>
+        </div>
+
+        {updateVersion && (
+          <button
+            type="button"
+            className="pill pill-update"
+            onClick={onOpenUpdates}
+            title={`${t(lang, "update_available")}: v${updateVersion}`}
+          >
+            <Download size={11} />
+            v{updateVersion}
+          </button>
+        )}
+
+        <span className="pill pill-tok">
+          {fmtTok(inputTokens)} / {fmtTok(outputTokens)}
         </span>
-        <span className="pill">{transportKind === "tauri" ? "Desktop" : "Web"}</span>
+
+        <button
+          type="button"
+          className={`icon-btn ${inspectorOpen ? "active" : ""}`}
+          title={`${t(lang, "inspector")} (Ctrl/Cmd+I)`}
+          onClick={onToggleInspector}
+        >
+          <PanelRight size={16} />
+        </button>
       </div>
     </header>
   );

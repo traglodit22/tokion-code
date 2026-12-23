@@ -2,16 +2,18 @@
 
 pub mod config;
 
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::collections::{HashMap, HashSet};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::{mpsc, Mutex, RwLock};
 use tokion_code_core::approval::ApprovalBroker;
+use tokion_code_core::detect_lsp_servers;
 use tokion_code_core::engine::{
     spawn_native_agent, NativeAgentConfig, NativeAgentControl, NativeAgentHandle,
 };
@@ -24,11 +26,24 @@ use tokion_code_protocol::{
 use uuid::Uuid;
 
 use crate::config::{
-    default_config_path, default_db_path, AppConfigPublic, DesktopConfig, SaveConfigInput,
+    default_config_path, default_db_path, AppConfigPublic, DesktopConfig, ProviderPreset,
+    SaveConfigInput,
 };
 
 const MAX_DIFF_BYTES: usize = 64 * 1024;
+const MAX_FILE_READ_BYTES: usize = 256 * 1024;
+const MAX_DIR_ENTRIES: usize = 500;
 const GIT_DIFF_TIMEOUT: Duration = Duration::from_secs(5);
+const GIT_META_TIMEOUT: Duration = Duration::from_secs(3);
+const RELEASE_REPO: &str = "traglodit22/tokion-code";
+const IGNORED_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    ".next",
+    "dist",
+    "__pycache__",
+];
 
 #[derive(Serialize)]
 pub struct DiffResult {
@@ -36,11 +51,83 @@ pub struct DiffResult {
     pub diff: String,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct TestConnectionInput {
+    pub provider: ProviderPreset,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub custom_openai_base_url: Option<String>,
+    #[serde(default)]
+    pub custom_anthropic_base_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ConnectionTestResult {
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub model_count: usize,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WorkspaceEntry {
+    pub name: String,
+    pub rel_path: String,
+    pub is_dir: bool,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WorkspaceFileContent {
+    pub rel_path: String,
+    pub content: String,
+    pub language: String,
+    pub size: u64,
+    pub truncated: bool,
+    pub is_binary: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct InstructionFileInfo {
+    pub rel_path: String,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WorkspaceContextInfo {
+    pub git_branch: Option<String>,
+    pub instruction_files: Vec<InstructionFileInfo>,
+    pub lsp_servers: Vec<String>,
+    pub mcp_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdateCheckResult {
+    pub current_version: String,
+    pub latest_version: String,
+    pub has_update: bool,
+    pub release_url: String,
+    pub notes: String,
+    pub published_at: Option<String>,
+    pub platform: String,
+}
+
+#[derive(Deserialize)]
+struct GithubReleaseDto {
+    tag_name: String,
+    html_url: String,
+    #[serde(default)]
+    body: String,
+    published_at: Option<String>,
+}
+
 pub struct DesktopState {
     config: RwLock<DesktopConfig>,
     config_path: PathBuf,
     store: Arc<SessionStore>,
     approvals: ApprovalBroker,
+    allowed_workspaces: RwLock<HashSet<PathBuf>>,
     sessions: Mutex<HashMap<String, SessionSummary>>,
     handles: Mutex<HashMap<String, NativeAgentHandle>>,
     resume_lock: Mutex<()>,
@@ -62,8 +149,22 @@ impl DesktopState {
         };
 
         let mut initial_sessions = HashMap::new();
+        let mut allowed_workspaces = HashSet::new();
+        if !cfg.last_workspace.trim().is_empty() {
+            if let Ok(p) = std::fs::canonicalize(&cfg.last_workspace) {
+                allowed_workspaces.insert(p);
+            }
+        }
+        for w in &cfg.recent_workspaces {
+            if let Ok(p) = std::fs::canonicalize(w) {
+                allowed_workspaces.insert(p);
+            }
+        }
         for s in store.list_sessions().unwrap_or_default() {
             if s.agent == AgentKind::Native {
+                if let Ok(p) = std::fs::canonicalize(&s.workspace) {
+                    allowed_workspaces.insert(p);
+                }
                 initial_sessions.insert(s.id.clone(), s);
             }
         }
@@ -131,6 +232,7 @@ impl DesktopState {
             config_path: cfg_path,
             store,
             approvals: ApprovalBroker::default(),
+            allowed_workspaces: RwLock::new(allowed_workspaces),
             sessions: Mutex::new(initial_sessions),
             handles: Mutex::new(HashMap::new()),
             resume_lock: Mutex::new(()),
@@ -140,6 +242,27 @@ impl DesktopState {
                 .unwrap_or_default(),
             events_tx,
         })
+    }
+
+    async fn allow_workspace(&self, path: &Path) -> Result<PathBuf, String> {
+        let canon =
+            std::fs::canonicalize(path).map_err(|e| format!("invalid workspace path: {e}"))?;
+        if !canon.is_dir() {
+            return Err("workspace path is not a directory".into());
+        }
+        self.allowed_workspaces.write().await.insert(canon.clone());
+        Ok(canon)
+    }
+
+    async fn ensure_allowed_workspace(&self, workspace: &str) -> Result<PathBuf, String> {
+        let canon =
+            std::fs::canonicalize(workspace).map_err(|e| format!("invalid workspace path: {e}"))?;
+        let allowed = self.allowed_workspaces.read().await;
+        if allowed.contains(&canon) {
+            Ok(canon)
+        } else {
+            Err("workspace is not authorized; open it using the folder picker".into())
+        }
     }
 
     async fn ensure_handle(&self, session_id: &str) -> Result<NativeAgentHandle, String> {
@@ -195,6 +318,189 @@ pub fn filter_workspace_sessions(
     out
 }
 
+pub fn parse_semver(s: &str) -> Option<(u64, u64, u64)> {
+    let clean = s
+        .trim()
+        .trim_start_matches('v')
+        .split(['-', '+'])
+        .next()
+        .unwrap_or("");
+    let mut parts = clean.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+pub fn is_newer(latest: &str, current: &str) -> bool {
+    match (parse_semver(latest), parse_semver(current)) {
+        (Some(l), Some(c)) => l > c,
+        _ => false,
+    }
+}
+
+fn resolve_safe_workspace_path(
+    workspace: &Path,
+    rel_path: &str,
+) -> Result<(PathBuf, PathBuf), String> {
+    let canon_root =
+        std::fs::canonicalize(workspace).map_err(|e| format!("invalid workspace path: {e}"))?;
+    let trimmed = rel_path.trim().trim_start_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return Ok((canon_root.clone(), canon_root));
+    }
+    let rel = Path::new(trimmed);
+    let mut cur = canon_root.clone();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => {
+                cur.push(seg);
+                let meta = std::fs::symlink_metadata(&cur)
+                    .map_err(|e| format!("path inaccessible: {e}"))?;
+                if meta.file_type().is_symlink() {
+                    return Err("symlinks are not allowed in workspace preview".into());
+                }
+            }
+            Component::CurDir => {}
+            _ => return Err("path traversal is not allowed".into()),
+        }
+    }
+    let canon_target =
+        std::fs::canonicalize(&cur).map_err(|e| format!("path inaccessible: {e}"))?;
+    if !canon_target.starts_with(&canon_root) {
+        return Err("path escapes workspace root".into());
+    }
+    Ok((canon_root, canon_target))
+}
+
+pub fn list_workspace_dir_impl(
+    workspace: &Path,
+    rel_path: &str,
+) -> Result<Vec<WorkspaceEntry>, String> {
+    let (canon_root, canon_dir) = resolve_safe_workspace_path(workspace, rel_path)?;
+    if !canon_dir.is_dir() {
+        return Err("target path is not a directory".into());
+    }
+    let is_root = canon_dir == canon_root;
+    let rd = std::fs::read_dir(&canon_dir).map_err(|e| e.to_string())?;
+    let mut entries = Vec::new();
+    for item in rd.flatten() {
+        let name = item.file_name().to_string_lossy().to_string();
+        if is_root && IGNORED_DIRS.contains(&name.as_str()) {
+            continue;
+        }
+        let path = item.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let is_dir = meta.is_dir();
+        if is_dir && IGNORED_DIRS.contains(&name.as_str()) {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(&canon_root)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| name.clone());
+        entries.push(WorkspaceEntry {
+            name,
+            rel_path: rel,
+            is_dir,
+            size: if is_dir { 0 } else { meta.len() },
+        });
+    }
+    entries.sort_by(|a, b| {
+        b.is_dir.cmp(&a.is_dir).then_with(|| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+        })
+    });
+    entries.truncate(MAX_DIR_ENTRIES);
+    Ok(entries)
+}
+
+fn infer_language(path: &Path) -> String {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if name == "dockerfile" {
+        return "dockerfile".into();
+    }
+    if name == "makefile" {
+        return "makefile".into();
+    }
+    match ext.as_str() {
+        "rs" => "rust",
+        "ts" | "tsx" => "typescript",
+        "js" | "jsx" | "mjs" | "cjs" => "javascript",
+        "py" => "python",
+        "go" => "go",
+        "json" => "json",
+        "toml" => "toml",
+        "yaml" | "yml" => "yaml",
+        "md" => "markdown",
+        "html" | "htm" => "html",
+        "css" | "scss" => "css",
+        "sh" | "bash" | "zsh" => "shell",
+        "sql" => "sql",
+        "xml" | "svg" => "xml",
+        _ => "text",
+    }
+    .to_string()
+}
+
+pub fn read_workspace_file_impl(
+    workspace: &Path,
+    rel_path: &str,
+) -> Result<WorkspaceFileContent, String> {
+    let (canon_root, canon_file) = resolve_safe_workspace_path(workspace, rel_path)?;
+    let meta = std::fs::metadata(&canon_file).map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("target path is not a file".into());
+    }
+    let size = meta.len();
+    let file = std::fs::File::open(&canon_file).map_err(|e| e.to_string())?;
+    let mut buf = Vec::new();
+    file.take((MAX_FILE_READ_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
+    let truncated = buf.len() > MAX_FILE_READ_BYTES;
+    if truncated {
+        buf.truncate(MAX_FILE_READ_BYTES);
+    }
+    let is_binary = buf.iter().take(4096).any(|&b| b == 0);
+    let content = if is_binary {
+        String::new()
+    } else {
+        String::from_utf8_lossy(&buf).to_string()
+    };
+    let clean_rel = canon_file
+        .strip_prefix(&canon_root)
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| rel_path.to_string());
+    Ok(WorkspaceFileContent {
+        rel_path: clean_rel,
+        content,
+        language: infer_language(&canon_file),
+        size,
+        truncated,
+        is_binary,
+    })
+}
+
 #[tauri::command]
 async fn get_config(state: State<'_, Arc<DesktopState>>) -> Result<AppConfigPublic, String> {
     Ok(state.config.read().await.to_public())
@@ -224,9 +530,158 @@ async fn save_config(
 }
 
 #[tauri::command]
+async fn test_provider_connection(
+    state: State<'_, Arc<DesktopState>>,
+    input: TestConnectionInput,
+) -> Result<ConnectionTestResult, String> {
+    let cfg = state.config.read().await.clone();
+    let openai_base = match input.provider {
+        ProviderPreset::Custom => input
+            .custom_openai_base_url
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .trim_end_matches('/')
+            .to_string(),
+        _ => input.provider.default_openai_base().to_string(),
+    };
+    let same_origin = input.provider == cfg.provider
+        && (input.provider != ProviderPreset::Custom
+            || openai_base == cfg.custom_openai_base_url.trim_end_matches('/'));
+    let eff_key = input
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            if same_origin && !cfg.api_key.trim().is_empty() {
+                Some(cfg.api_key.trim().to_string())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_default();
+
+    if openai_base.is_empty() {
+        return Ok(ConnectionTestResult {
+            ok: false,
+            latency_ms: 0,
+            model_count: 0,
+            message: "OpenAI-compatible Base URL is empty".into(),
+        });
+    }
+    let parsed_url = match reqwest::Url::parse(&openai_base) {
+        Ok(u) => u,
+        Err(e) => {
+            return Ok(ConnectionTestResult {
+                ok: false,
+                latency_ms: 0,
+                model_count: 0,
+                message: format!("Invalid Base URL: {e}"),
+            });
+        }
+    };
+    let host = parsed_url.host_str().unwrap_or("");
+    let is_loopback = matches!(host, "127.0.0.1" | "localhost" | "::1");
+    if parsed_url.scheme() != "https" && !is_loopback {
+        return Ok(ConnectionTestResult {
+            ok: false,
+            latency_ms: 0,
+            model_count: 0,
+            message: "HTTPS is required for non-local providers".into(),
+        });
+    }
+    if eff_key.is_empty() {
+        return Ok(ConnectionTestResult {
+            ok: false,
+            latency_ms: 0,
+            model_count: 0,
+            message: "API key is required".into(),
+        });
+    }
+
+    let url = format!("{openai_base}/models");
+    let started = Instant::now();
+    let resp = state
+        .http
+        .get(&url)
+        .bearer_auth(&eff_key)
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await;
+    let latency_ms = started.elapsed().as_millis() as u64;
+
+    match resp {
+        Ok(r) => {
+            let status = r.status();
+            if !status.is_success() {
+                return Ok(ConnectionTestResult {
+                    ok: false,
+                    latency_ms,
+                    model_count: 0,
+                    message: format!("Provider returned HTTP {status}"),
+                });
+            }
+            let body = match r.json::<serde_json::Value>().await {
+                Ok(v) => v,
+                Err(_) => {
+                    return Ok(ConnectionTestResult {
+                        ok: false,
+                        latency_ms,
+                        model_count: 0,
+                        message: "Provider did not return valid JSON from /models".into(),
+                    });
+                }
+            };
+            let Some(arr) = body.get("data").and_then(|d| d.as_array()) else {
+                return Ok(ConnectionTestResult {
+                    ok: false,
+                    latency_ms,
+                    model_count: 0,
+                    message: "Unexpected /models response (missing data array)".into(),
+                });
+            };
+            let model_count = arr.len();
+            Ok(ConnectionTestResult {
+                ok: true,
+                latency_ms,
+                model_count,
+                message: format!("Connected ({latency_ms} ms, {model_count} models)"),
+            })
+        }
+        Err(e) => Ok(ConnectionTestResult {
+            ok: false,
+            latency_ms,
+            model_count: 0,
+            message: format!("Connection failed: {e}"),
+        }),
+    }
+}
+
+#[tauri::command]
 async fn list_models(state: State<'_, Arc<DesktopState>>) -> Result<Vec<ModelInfo>, String> {
     let prov = state.config.read().await.provider_config(None);
     Ok(fetch_models(&state.http, &prov).await)
+}
+
+#[tauri::command]
+async fn pick_workspace_folder(
+    app: AppHandle,
+    state: State<'_, Arc<DesktopState>>,
+) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let picked = tokio::task::spawn_blocking(move || app.dialog().file().blocking_pick_folder())
+        .await
+        .map_err(|e| format!("folder dialog task failed: {e}"))?;
+    let Some(fp) = picked else {
+        return Ok(None);
+    };
+    let path = fp
+        .into_path()
+        .map_err(|e| format!("unsupported folder path: {e}"))?;
+    let canon = state.allow_workspace(&path).await?;
+    Ok(Some(canon.to_string_lossy().to_string()))
 }
 
 #[tauri::command]
@@ -234,8 +689,9 @@ async fn list_sessions(
     state: State<'_, Arc<DesktopState>>,
     workspace: String,
 ) -> Result<Vec<SessionSummary>, String> {
+    let canon = state.ensure_allowed_workspace(&workspace).await?;
     let all: Vec<SessionSummary> = state.sessions.lock().await.values().cloned().collect();
-    Ok(filter_workspace_sessions(all, Path::new(&workspace)))
+    Ok(filter_workspace_sessions(all, &canon))
 }
 
 #[tauri::command]
@@ -245,8 +701,7 @@ async fn create_session(
     mode: AgentMode,
     model: Option<String>,
 ) -> Result<SessionSummary, String> {
-    let canon_ws =
-        std::fs::canonicalize(&workspace).map_err(|e| format!("invalid workspace path: {e}"))?;
+    let canon_ws = state.ensure_allowed_workspace(&workspace).await?;
     let cfg = state.config.read().await.clone();
     let eff_model = model
         .filter(|m| !m.trim().is_empty())
@@ -296,6 +751,43 @@ async fn create_session(
 }
 
 #[tauri::command]
+async fn rename_session(
+    state: State<'_, Arc<DesktopState>>,
+    session_id: String,
+    title: String,
+) -> Result<SessionSummary, String> {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return Err("Session title cannot be empty".into());
+    }
+    let truncated: String = trimmed.chars().take(120).collect();
+    if !state.store.rename_session(&session_id, &truncated)? {
+        return Err("session not found".into());
+    }
+    let mut sessions = state.sessions.lock().await;
+    let s = sessions
+        .get_mut(&session_id)
+        .ok_or_else(|| "session not found".to_string())?;
+    s.title = truncated;
+    s.updated_at = Utc::now();
+    Ok(s.clone())
+}
+
+#[tauri::command]
+async fn delete_session(
+    state: State<'_, Arc<DesktopState>>,
+    session_id: String,
+) -> Result<(), String> {
+    let _guard = state.resume_lock.lock().await;
+    state.store.delete_session(&session_id)?;
+    if let Some(h) = state.handles.lock().await.remove(&session_id) {
+        let _ = h.try_send(NativeAgentControl::Cancel);
+    }
+    state.sessions.lock().await.remove(&session_id);
+    Ok(())
+}
+
+#[tauri::command]
 async fn get_session_messages(
     state: State<'_, Arc<DesktopState>>,
     session_id: String,
@@ -333,7 +825,7 @@ async fn send_prompt(
         let mut sessions = state.sessions.lock().await;
         if let Some(s) = sessions.get_mut(&session_id) {
             if s.title == "New session" {
-                s.title = trimmed.chars().take(40).collect();
+                s.title = trimmed.chars().take(48).collect();
                 s.updated_at = Utc::now();
                 let _ = state.store.upsert_session(s);
             }
@@ -384,9 +876,111 @@ async fn compact_session(
 }
 
 #[tauri::command]
-async fn get_workspace_diff(workspace: String) -> Result<DiffResult, String> {
-    let canon =
-        std::fs::canonicalize(&workspace).map_err(|e| format!("invalid workspace path: {e}"))?;
+async fn list_workspace_dir(
+    state: State<'_, Arc<DesktopState>>,
+    workspace: String,
+    rel_path: String,
+) -> Result<Vec<WorkspaceEntry>, String> {
+    let canon = state.ensure_allowed_workspace(&workspace).await?;
+    list_workspace_dir_impl(&canon, &rel_path)
+}
+
+#[tauri::command]
+async fn read_workspace_file(
+    state: State<'_, Arc<DesktopState>>,
+    workspace: String,
+    rel_path: String,
+) -> Result<WorkspaceFileContent, String> {
+    let canon = state.ensure_allowed_workspace(&workspace).await?;
+    read_workspace_file_impl(&canon, &rel_path)
+}
+
+#[tauri::command]
+async fn get_workspace_context(
+    state: State<'_, Arc<DesktopState>>,
+    workspace: String,
+) -> Result<WorkspaceContextInfo, String> {
+    let canon = state.ensure_allowed_workspace(&workspace).await?;
+    let branch_out = tokio::time::timeout(
+        GIT_META_TIMEOUT,
+        tokio::process::Command::new("git")
+            .arg("-C")
+            .arg(&canon)
+            .args(["rev-parse", "--abbrev-ref", "HEAD"])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .filter(|o| o.status.success())
+    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    .filter(|s| !s.is_empty());
+
+    let mut instruction_files = Vec::new();
+    for name in ["AGENTS.md", "CLAUDE.md"] {
+        let p = canon.join(name);
+        if let Ok(meta) = std::fs::symlink_metadata(&p) {
+            if !meta.file_type().is_symlink() && meta.is_file() {
+                instruction_files.push(InstructionFileInfo {
+                    rel_path: name.to_string(),
+                    bytes: meta.len(),
+                });
+            }
+        }
+    }
+    let rules_dir = canon.join(".tokion").join("rules");
+    let rules_is_real_dir = std::fs::symlink_metadata(&rules_dir)
+        .map(|m| !m.file_type().is_symlink() && m.is_dir())
+        .unwrap_or(false);
+    if rules_is_real_dir {
+        if let Ok(rd) = std::fs::read_dir(&rules_dir) {
+            let mut rules: Vec<_> = rd
+                .flatten()
+                .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("md"))
+                .collect();
+            rules.sort_by_key(|e| e.file_name());
+            for entry in rules {
+                if let Ok(meta) = std::fs::symlink_metadata(entry.path()) {
+                    if !meta.file_type().is_symlink() && meta.is_file() {
+                        instruction_files.push(InstructionFileInfo {
+                            rel_path: format!(
+                                ".tokion/rules/{}",
+                                entry.file_name().to_string_lossy()
+                            ),
+                            bytes: meta.len(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let lsp_servers = tokio::task::spawn_blocking(|| {
+        detect_lsp_servers()
+            .into_iter()
+            .filter_map(|(name, found)| found.map(|_| name.to_string()))
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
+
+    let mcp_count = state.config.read().await.mcp_servers.len();
+
+    Ok(WorkspaceContextInfo {
+        git_branch: branch_out,
+        instruction_files,
+        lsp_servers,
+        mcp_count,
+    })
+}
+
+#[tauri::command]
+async fn get_workspace_diff(
+    state: State<'_, Arc<DesktopState>>,
+    workspace: String,
+) -> Result<DiffResult, String> {
+    let canon = state.ensure_allowed_workspace(&workspace).await?;
     let status = tokio::time::timeout(
         GIT_DIFF_TIMEOUT,
         tokio::process::Command::new("git")
@@ -427,6 +1021,44 @@ async fn get_workspace_diff(workspace: String) -> Result<DiffResult, String> {
 }
 
 #[tauri::command]
+async fn check_release_update(
+    state: State<'_, Arc<DesktopState>>,
+) -> Result<UpdateCheckResult, String> {
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    let url = format!("https://api.github.com/repos/{RELEASE_REPO}/releases/latest");
+    let resp = state
+        .http
+        .get(&url)
+        .header("Accept", "application/vnd.github+json")
+        .header(
+            "User-Agent",
+            concat!("tokion-code-desktop/", env!("CARGO_PKG_VERSION")),
+        )
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .map_err(|e| format!("Failed checking updates: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("GitHub Releases returned HTTP {}", resp.status()));
+    }
+    let rel: GithubReleaseDto = resp
+        .json()
+        .await
+        .map_err(|e| format!("Invalid release metadata: {e}"))?;
+    let latest_clean = rel.tag_name.trim_start_matches('v').to_string();
+    let has_update = is_newer(&rel.tag_name, &current);
+    Ok(UpdateCheckResult {
+        current_version: current,
+        latest_version: latest_clean,
+        has_update,
+        release_url: rel.html_url,
+        notes: rel.body.chars().take(2000).collect(),
+        published_at: rel.published_at,
+        platform: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+    })
+}
+
+#[tauri::command]
 async fn resolve_approval(
     state: State<'_, Arc<DesktopState>>,
     decision: ApprovalDecision,
@@ -452,6 +1084,8 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let state = Arc::new(DesktopState::init(app.handle().clone())?);
             app.manage(state);
@@ -460,9 +1094,13 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_config,
             save_config,
+            pick_workspace_folder,
+            test_provider_connection,
             list_models,
             list_sessions,
             create_session,
+            rename_session,
+            delete_session,
             get_session_messages,
             get_session_checkpoints,
             get_session_todos,
@@ -471,7 +1109,11 @@ pub fn run() {
             set_session_mode,
             undo_checkpoint,
             compact_session,
+            list_workspace_dir,
+            read_workspace_file,
+            get_workspace_context,
             get_workspace_diff,
+            check_release_update,
             resolve_approval,
         ])
         .run(tauri::generate_context!())
@@ -511,5 +1153,34 @@ mod tests {
         let filtered = filter_workspace_sessions(list, ws1.path());
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].id, "native-ws1");
+    }
+
+    #[test]
+    fn workspace_dir_and_file_block_traversal_and_filter_noise() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join("src")).unwrap();
+        std::fs::create_dir_all(ws.path().join("node_modules/pkg")).unwrap();
+        std::fs::write(ws.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(ws.path().join("README.md"), "# Hello").unwrap();
+
+        let entries = list_workspace_dir_impl(ws.path(), "").unwrap();
+        let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["src", "README.md"]);
+
+        let file = read_workspace_file_impl(ws.path(), "src/main.rs").unwrap();
+        assert_eq!(file.language, "rust");
+        assert!(file.content.contains("fn main()"));
+        assert!(!file.is_binary);
+
+        assert!(list_workspace_dir_impl(ws.path(), "../").is_err());
+        assert!(read_workspace_file_impl(ws.path(), "../../etc/passwd").is_err());
+    }
+
+    #[test]
+    fn semver_comparison_works() {
+        assert!(is_newer("v0.3.0", "0.2.1"));
+        assert!(is_newer("1.0.0", "0.9.9"));
+        assert!(!is_newer("v0.3.0", "0.3.0"));
+        assert!(!is_newer("v0.2.9", "0.3.0"));
     }
 }

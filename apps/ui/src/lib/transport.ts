@@ -1,28 +1,41 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { relaunch } from "@tauri-apps/plugin-process";
+import { check as checkUpdater } from "@tauri-apps/plugin-updater";
 import type {
   AgentMode,
   AppConfigPublic,
   ApprovalDecision,
   CheckpointInfo,
+  ConnectionTestResult,
   DaemonEvent,
   DiffResult,
   ModelInfo,
   SaveConfigInput,
   SessionMessage,
   SessionSummary,
+  TestConnectionInput,
   TodoItem,
+  UiDensity,
+  UiLanguage,
+  UiTheme,
+  UpdateCheckResult,
+  WorkspaceContextInfo,
+  WorkspaceEntry,
+  WorkspaceFileContent,
 } from "../types";
 
 export interface TokionTransport {
   readonly kind: "tauri" | "web";
   getConfig(): Promise<AppConfigPublic>;
   saveConfig(input: SaveConfigInput): Promise<AppConfigPublic>;
+  testConnection(input: TestConnectionInput): Promise<ConnectionTestResult>;
   pickWorkspace(): Promise<string | null>;
   listModels(): Promise<ModelInfo[]>;
   listSessions(workspace: string): Promise<SessionSummary[]>;
   createSession(workspace: string, mode: AgentMode, model?: string): Promise<SessionSummary>;
+  renameSession(sessionId: string, title: string): Promise<SessionSummary>;
+  deleteSession(sessionId: string): Promise<void>;
   getMessages(sessionId: string): Promise<SessionMessage[]>;
   getCheckpoints(sessionId: string): Promise<CheckpointInfo[]>;
   getTodos(sessionId: string): Promise<TodoItem[]>;
@@ -31,7 +44,12 @@ export interface TokionTransport {
   setMode(sessionId: string, mode: AgentMode): Promise<void>;
   undoCheckpoint(sessionId: string, checkpointId: string): Promise<void>;
   compactSession(sessionId: string): Promise<void>;
+  listWorkspaceDir(workspace: string, relPath: string): Promise<WorkspaceEntry[]>;
+  readWorkspaceFile(workspace: string, relPath: string): Promise<WorkspaceFileContent>;
+  getWorkspaceContext(workspace: string): Promise<WorkspaceContextInfo>;
   getDiff(workspace: string): Promise<DiffResult>;
+  checkReleaseUpdate(): Promise<UpdateCheckResult>;
+  installSignedUpdate(onProgress?: (pct: number | null) => void): Promise<boolean>;
   resolveApproval(decision: ApprovalDecision): Promise<void>;
   subscribeEvents(cb: (ev: DaemonEvent) => void): Promise<() => void>;
 }
@@ -49,12 +67,11 @@ class TauriTransport implements TokionTransport {
   saveConfig(input: SaveConfigInput): Promise<AppConfigPublic> {
     return invoke("save_config", { input });
   }
+  testConnection(input: TestConnectionInput): Promise<ConnectionTestResult> {
+    return invoke("test_provider_connection", { input });
+  }
   async pickWorkspace(): Promise<string | null> {
-    const selected = await openDialog({ directory: true, multiple: false });
-    if (typeof selected === "string" && selected.trim()) {
-      return selected;
-    }
-    return null;
+    return invoke<string | null>("pick_workspace_folder");
   }
   listModels(): Promise<ModelInfo[]> {
     return invoke("list_models");
@@ -64,6 +81,12 @@ class TauriTransport implements TokionTransport {
   }
   createSession(workspace: string, mode: AgentMode, model?: string): Promise<SessionSummary> {
     return invoke("create_session", { workspace, mode, model: model ?? null });
+  }
+  renameSession(sessionId: string, title: string): Promise<SessionSummary> {
+    return invoke("rename_session", { sessionId, title });
+  }
+  deleteSession(sessionId: string): Promise<void> {
+    return invoke("delete_session", { sessionId });
   }
   getMessages(sessionId: string): Promise<SessionMessage[]> {
     return invoke("get_session_messages", { sessionId });
@@ -89,8 +112,40 @@ class TauriTransport implements TokionTransport {
   compactSession(sessionId: string): Promise<void> {
     return invoke("compact_session", { sessionId });
   }
+  listWorkspaceDir(workspace: string, relPath: string): Promise<WorkspaceEntry[]> {
+    return invoke("list_workspace_dir", { workspace, relPath });
+  }
+  readWorkspaceFile(workspace: string, relPath: string): Promise<WorkspaceFileContent> {
+    return invoke("read_workspace_file", { workspace, relPath });
+  }
+  getWorkspaceContext(workspace: string): Promise<WorkspaceContextInfo> {
+    return invoke("get_workspace_context", { workspace });
+  }
   getDiff(workspace: string): Promise<DiffResult> {
     return invoke("get_workspace_diff", { workspace });
+  }
+  checkReleaseUpdate(): Promise<UpdateCheckResult> {
+    return invoke("check_release_update");
+  }
+  async installSignedUpdate(onProgress?: (pct: number | null) => void): Promise<boolean> {
+    const update = await checkUpdater();
+    if (!update) return false;
+    let total = 0;
+    let downloaded = 0;
+    await update.downloadAndInstall((event) => {
+      if (event.event === "Started") {
+        total = event.data.contentLength ?? 0;
+        downloaded = 0;
+        onProgress?.(total > 0 ? 0 : null);
+      } else if (event.event === "Progress") {
+        downloaded += event.data.chunkLength;
+        onProgress?.(total > 0 ? Math.min(100, Math.round((downloaded / total) * 100)) : null);
+      } else if (event.event === "Finished") {
+        onProgress?.(100);
+      }
+    });
+    await relaunch();
+    return true;
   }
   resolveApproval(decision: ApprovalDecision): Promise<void> {
     return invoke("resolve_approval", { decision });
@@ -115,6 +170,24 @@ class WebDaemonTransport implements TokionTransport {
 
   private get token(): string {
     return localStorage.getItem("tokion_auth_token") || "";
+  }
+
+  private getUiPrefs() {
+    return {
+      ui_language: (localStorage.getItem("tokion_ui_lang") === "ru" ? "ru" : "en") as UiLanguage,
+      ui_theme: (["obsidian", "midnight", "light"].includes(
+        localStorage.getItem("tokion_ui_theme") || ""
+      )
+        ? localStorage.getItem("tokion_ui_theme")
+        : "obsidian") as UiTheme,
+      ui_font_size: Math.min(
+        18,
+        Math.max(12, Number(localStorage.getItem("tokion_ui_font_size") || 14))
+      ),
+      ui_density: (localStorage.getItem("tokion_ui_density") === "compact"
+        ? "compact"
+        : "comfortable") as UiDensity,
+    };
   }
 
   private async req<T>(path: string, init?: RequestInit): Promise<T> {
@@ -143,6 +216,7 @@ class WebDaemonTransport implements TokionTransport {
     const mcp = await this.req<{ servers: AppConfigPublic["mcp_servers"] }>("/api/mcp/servers").catch(
       () => ({ servers: [] })
     );
+    const prefs = this.getUiPrefs();
     return {
       provider: status.provider,
       has_api_key: true,
@@ -153,12 +227,27 @@ class WebDaemonTransport implements TokionTransport {
       lsp_enabled: true,
       thinking_budget: null,
       last_workspace: status.allowed_roots?.[0] || "",
+      recent_workspaces: status.allowed_roots || [],
+      auto_check_updates: true,
+      sound_notifications: false,
       mcp_servers: mcp.servers || [],
+      ...prefs,
     };
   }
 
-  async saveConfig(_input: SaveConfigInput): Promise<AppConfigPublic> {
-    throw new Error("Configure daemon settings in config.toml when using Web mode.");
+  async saveConfig(input: SaveConfigInput): Promise<AppConfigPublic> {
+    if (input.ui_language) localStorage.setItem("tokion_ui_lang", input.ui_language);
+    if (input.ui_theme) localStorage.setItem("tokion_ui_theme", input.ui_theme);
+    if (input.ui_font_size) localStorage.setItem("tokion_ui_font_size", String(input.ui_font_size));
+    if (input.ui_density) localStorage.setItem("tokion_ui_density", input.ui_density);
+    return this.getConfig();
+  }
+
+  async testConnection(): Promise<ConnectionTestResult> {
+    const started = performance.now();
+    await this.req("/api/status");
+    const ms = Math.round(performance.now() - started);
+    return { ok: true, latency_ms: ms, model_count: 0, message: `Daemon reachable (${ms} ms)` };
   }
 
   async pickWorkspace(): Promise<string | null> {
@@ -186,6 +275,14 @@ class WebDaemonTransport implements TokionTransport {
       body: JSON.stringify({ agent: "native", workspace, mode, model: model ?? null }),
     });
     return data.session;
+  }
+
+  async renameSession(): Promise<SessionSummary> {
+    throw new Error("Rename is available in Desktop mode.");
+  }
+
+  async deleteSession(): Promise<void> {
+    throw new Error("Delete is available in Desktop mode.");
   }
 
   async getMessages(sessionId: string): Promise<SessionMessage[]> {
@@ -239,11 +336,39 @@ class WebDaemonTransport implements TokionTransport {
     });
   }
 
+  async listWorkspaceDir(): Promise<WorkspaceEntry[]> {
+    return [];
+  }
+
+  async readWorkspaceFile(): Promise<WorkspaceFileContent> {
+    throw new Error("File viewer is available in Desktop mode.");
+  }
+
+  async getWorkspaceContext(): Promise<WorkspaceContextInfo> {
+    return { git_branch: null, instruction_files: [], lsp_servers: [], mcp_count: 0 };
+  }
+
   async getDiff(workspace: string): Promise<DiffResult> {
     const sessions = await this.listSessions(workspace);
     const active = sessions.find((s) => s.workspace === workspace) || sessions[0];
     if (!active) return { status: "", diff: "" };
     return this.req(`/api/sessions/${encodeURIComponent(active.id)}/diff`);
+  }
+
+  async checkReleaseUpdate(): Promise<UpdateCheckResult> {
+    return {
+      current_version: "0.3.0",
+      latest_version: "0.3.0",
+      has_update: false,
+      release_url: "https://github.com/traglodit22/tokion-code/releases/latest",
+      notes: "",
+      published_at: null,
+      platform: "web",
+    };
+  }
+
+  async installSignedUpdate(): Promise<boolean> {
+    return false;
   }
 
   async resolveApproval(decision: ApprovalDecision): Promise<void> {

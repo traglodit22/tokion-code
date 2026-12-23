@@ -17,9 +17,11 @@ jobs:
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             args: --target x86_64-unknown-linux-gnu
+            updater_key: linux-x86_64
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             args: --target x86_64-pc-windows-msvc
+            updater_key: windows-x86_64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -45,36 +47,85 @@ jobs:
           pnpm --dir apps/ui install --frozen-lockfile
           pnpm --dir apps/desktop install --frozen-lockfile
       - name: Build Tauri desktop bundle
-        run: pnpm --dir apps/desktop tauri build ${{ matrix.args }}
-      - name: Collect desktop installers & checksums
         shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          shopt -s nullglob
+          EXTRA_ARGS=()
+          if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+            echo "Signing key detected: enabling updater artifacts."
+            EXTRA_ARGS+=(--config '{"bundle":{"createUpdaterArtifacts":true}}')
+          else
+            echo "No TAURI_SIGNING_PRIVATE_KEY secret set; building installers without updater signatures."
+          fi
+          pnpm --dir apps/desktop tauri build ${{ matrix.args }} "${EXTRA_ARGS[@]}"
+      - name: Collect desktop installers, signatures & checksums
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+          UPDATER_KEY: ${{ matrix.updater_key }}
+        run: |
+          set -euo pipefail
           mkdir -p desktop-dist
           BUNDLE_DIR="apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle"
           COUNT=0
-          while IFS= read -r -d '' f; do
-            base="$(basename "$f")"
-            dest="${base// /-}"
-            if [ -e "desktop-dist/$dest" ]; then
-              echo "Normalized filename collision: $dest (from $f)" >&2
-              exit 1
+          for sub in appimage deb msi nsis; do
+            if [ ! -d "$BUNDLE_DIR/$sub" ]; then
+              continue
             fi
-            cp "$f" "desktop-dist/$dest"
-            COUNT=$((COUNT + 1))
-          done < <(find "$BUNDLE_DIR" -type f \( -name '*.msi' -o -name '*.exe' -o -name '*.AppImage' -o -name '*.deb' \) -print0)
+            while IFS= read -r -d '' f; do
+              base="$(basename "$f")"
+              dest="${base// /-}"
+              if [ -e "desktop-dist/$dest" ]; then
+                echo "Normalized filename collision: $dest (from $f)" >&2
+                exit 1
+              fi
+              cp "$f" "desktop-dist/$dest"
+              COUNT=$((COUNT + 1))
+            done < <(find "$BUNDLE_DIR/$sub" -maxdepth 1 -type f ! -name 'linuxdeploy*' \( -name '*.msi' -o -name '*.exe' -o -name '*.AppImage' -o -name '*.deb' -o -name '*.sig' -o -name '*.zip' \) -print0)
+          done
           if [ "$COUNT" -eq 0 ]; then
             echo "No desktop installers found in $BUNDLE_DIR" >&2
             exit 1
           fi
           (cd desktop-dist && for f in *; do
+            case "$f" in
+              *.sig|*.sha256) continue ;;
+            esac
             if command -v sha256sum >/dev/null 2>&1; then
               sha256sum "$f" > "${f}.sha256"
             else
               shasum -a 256 "$f" > "${f}.sha256"
             fi
           done)
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+            const key = process.env.UPDATER_KEY;
+            const tag = process.env.TAG;
+            const repo = process.env.REPO;
+            const files = fs.readdirSync("desktop-dist");
+            const sigName = files.find(f => (key.startsWith("linux") ? f.endsWith(".AppImage.sig") : f.endsWith("-setup.exe.sig") || f.endsWith(".msi.sig")));
+            if (sigName) {
+              const assetName = sigName.replace(/\.sig$/, "");
+              const signature = fs.readFileSync(path.join("desktop-dist", sigName), "utf8").trim();
+              const version = JSON.parse(fs.readFileSync("apps/desktop/src-tauri/tauri.conf.json", "utf8")).version;
+              const meta = {
+                version,
+                key,
+                pub_date: new Date().toISOString(),
+                entry: {
+                  signature,
+                  url: `https://github.com/${repo}/releases/download/${tag}/${assetName}`
+                }
+              };
+              fs.writeFileSync(`desktop-dist/updater-meta-${key}.json`, JSON.stringify(meta, null, 2));
+              console.log("Wrote updater metadata for", key, assetName);
+            }
+          '
           ls -la desktop-dist
       - uses: actions/upload-artifact@v4
         with:
@@ -85,6 +136,9 @@ jobs:
   publish-linux-windows:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: build-linux-windows
+    concurrency:
+      group: release-manifest-${{ github.ref }}
+      cancel-in-progress: false
     permissions:
       contents: write
     runs-on: ubuntu-latest
@@ -94,11 +148,12 @@ jobs:
           pattern: desktop-fast-*
           path: desktop-dist
           merge-multiple: true
-      - name: Publish Linux & Windows Desktop assets
+      - name: Publish Linux & Windows Desktop assets (+ latest.json if signed)
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
+          HAS_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
         run: |
           set -euo pipefail
           for attempt in 1 2 3 4 5; do
@@ -111,6 +166,37 @@ jobs:
             sleep 2
           done
           gh release view "$TAG" >/dev/null
+          if gh release view "$TAG" --json assets --jq '.assets[].name' | grep -qx 'latest.json'; then
+            gh release download "$TAG" --pattern latest.json --output /tmp/existing-latest.json --clobber
+          else
+            rm -f /tmp/existing-latest.json
+          fi
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+            const metas = fs.readdirSync("desktop-dist").filter(f => /^updater-meta-.*\.json$/.test(f));
+            if (metas.length === 0) {
+              if (process.env.HAS_SIGNING_KEY === "true") {
+                console.error("Signing key is configured, but no updater metadata was produced.");
+                process.exit(1);
+              }
+              process.exit(0);
+            }
+            let latest = { version: "", notes: "Tokion Code update", pub_date: new Date().toISOString(), platforms: {} };
+            if (fs.existsSync("/tmp/existing-latest.json")) {
+              latest = JSON.parse(fs.readFileSync("/tmp/existing-latest.json", "utf8"));
+            }
+            latest.platforms = latest.platforms || {};
+            for (const m of metas) {
+              const data = JSON.parse(fs.readFileSync(path.join("desktop-dist", m), "utf8"));
+              latest.version = data.version;
+              latest.pub_date = data.pub_date;
+              latest.platforms[data.key] = data.entry;
+              fs.unlinkSync(path.join("desktop-dist", m));
+            }
+            fs.writeFileSync("desktop-dist/latest.json", JSON.stringify(latest, null, 2));
+            console.log("Generated latest.json with platforms:", Object.keys(latest.platforms));
+          '
           gh release upload "$TAG" desktop-dist/* --clobber
 
   build-macos:
@@ -122,10 +208,12 @@ jobs:
             target: aarch64-apple-darwin
             args: --target aarch64-apple-darwin
             arch_label: aarch64
+            updater_key: darwin-aarch64
           - os: macos-latest
             target: x86_64-apple-darwin
             args: --target x86_64-apple-darwin
             arch_label: x64
+            updater_key: darwin-x86_64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -146,13 +234,28 @@ jobs:
           pnpm --dir apps/ui install --frozen-lockfile
           pnpm --dir apps/desktop install --frozen-lockfile
       - name: Build Tauri macOS app bundle
-        run: pnpm --dir apps/desktop tauri build --bundles app ${{ matrix.args }}
-      - name: Package DMG & checksum
         shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+            EXTRA_ARGS+=(--config '{"bundle":{"createUpdaterArtifacts":true}}')
+          fi
+          pnpm --dir apps/desktop tauri build --bundles app ${{ matrix.args }} "${EXTRA_ARGS[@]}"
+      - name: Package DMG, updater tarball & checksums
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+          UPDATER_KEY: ${{ matrix.updater_key }}
         run: |
           set -euo pipefail
           VERSION="$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').version")"
-          APP_PATH="apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/macos/Tokion Code.app"
+          MACOS_DIR="apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/macos"
+          APP_PATH="${MACOS_DIR}/Tokion Code.app"
           if [ ! -d "$APP_PATH" ]; then
             echo "App bundle not found at $APP_PATH" >&2
             exit 1
@@ -164,6 +267,30 @@ jobs:
           DMG_NAME="Tokion-Code_${VERSION}_${{ matrix.arch_label }}.dmg"
           hdiutil create -volname "Tokion Code" -srcfolder dmg-staging -ov -format UDZO "desktop-dist/${DMG_NAME}"
           (cd desktop-dist && shasum -a 256 "${DMG_NAME}" > "${DMG_NAME}.sha256")
+          if [ -f "${MACOS_DIR}/Tokion Code.app.tar.gz" ] && [ -f "${MACOS_DIR}/Tokion Code.app.tar.gz.sig" ]; then
+            UPD_NAME="Tokion-Code_${VERSION}_${{ matrix.arch_label }}.app.tar.gz"
+            cp "${MACOS_DIR}/Tokion Code.app.tar.gz" "desktop-dist/${UPD_NAME}"
+            cp "${MACOS_DIR}/Tokion Code.app.tar.gz.sig" "desktop-dist/${UPD_NAME}.sig"
+            node -e '
+              const fs = require("fs");
+              const key = process.env.UPDATER_KEY;
+              const tag = process.env.TAG;
+              const repo = process.env.REPO;
+              const updName = process.argv[1];
+              const version = process.argv[2];
+              const signature = fs.readFileSync(`desktop-dist/${updName}.sig`, "utf8").trim();
+              const meta = {
+                version,
+                key,
+                pub_date: new Date().toISOString(),
+                entry: {
+                  signature,
+                  url: `https://github.com/${repo}/releases/download/${tag}/${updName}`
+                }
+              };
+              fs.writeFileSync(`desktop-dist/updater-meta-${key}.json`, JSON.stringify(meta, null, 2));
+            ' "${UPD_NAME}" "${VERSION}"
+          fi
           ls -la desktop-dist
       - uses: actions/upload-artifact@v4
         with:
@@ -174,6 +301,9 @@ jobs:
   publish-macos:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: build-macos
+    concurrency:
+      group: release-manifest-${{ github.ref }}
+      cancel-in-progress: false
     permissions:
       contents: write
     runs-on: ubuntu-latest
@@ -183,11 +313,12 @@ jobs:
           pattern: desktop-macos-*
           path: desktop-dist
           merge-multiple: true
-      - name: Publish macOS Desktop assets
+      - name: Publish macOS Desktop assets (+ merge latest.json if signed)
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
+          HAS_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
         run: |
           set -euo pipefail
           for attempt in 1 2 3 4 5; do
@@ -200,4 +331,35 @@ jobs:
             sleep 2
           done
           gh release view "$TAG" >/dev/null
+          if gh release view "$TAG" --json assets --jq '.assets[].name' | grep -qx 'latest.json'; then
+            gh release download "$TAG" --pattern latest.json --output /tmp/existing-latest.json --clobber
+          else
+            rm -f /tmp/existing-latest.json
+          fi
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+            const metas = fs.readdirSync("desktop-dist").filter(f => /^updater-meta-.*\.json$/.test(f));
+            if (metas.length === 0) {
+              if (process.env.HAS_SIGNING_KEY === "true") {
+                console.error("Signing key is configured, but no updater metadata was produced.");
+                process.exit(1);
+              }
+              process.exit(0);
+            }
+            let latest = { version: "", notes: "Tokion Code update", pub_date: new Date().toISOString(), platforms: {} };
+            if (fs.existsSync("/tmp/existing-latest.json")) {
+              latest = JSON.parse(fs.readFileSync("/tmp/existing-latest.json", "utf8"));
+            }
+            latest.platforms = latest.platforms || {};
+            for (const m of metas) {
+              const data = JSON.parse(fs.readFileSync(path.join("desktop-dist", m), "utf8"));
+              latest.version = data.version;
+              latest.pub_date = data.pub_date;
+              latest.platforms[data.key] = data.entry;
+              fs.unlinkSync(path.join("desktop-dist", m));
+            }
+            fs.writeFileSync("desktop-dist/latest.json", JSON.stringify(latest, null, 2));
+            console.log("Updated latest.json with platforms:", Object.keys(latest.platforms));
+          '
           gh release upload "$TAG" desktop-dist/* --clobber

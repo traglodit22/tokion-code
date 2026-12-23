@@ -9,6 +9,7 @@ mod scheduler;
 mod service;
 mod session;
 mod telegram_bridge;
+mod updater;
 mod worktree;
 
 use std::net::SocketAddr;
@@ -114,6 +115,15 @@ enum Commands {
     },
     /// Check installed agents, git, LSP servers, MCP config, and provider health
     Doctor,
+    /// Check for updates or self-update the `tokion-code` binary from GitHub Releases
+    Update {
+        /// Only check if a newer version is available without installing
+        #[arg(long)]
+        check: bool,
+        /// Install a specific release tag/version (e.g. v0.3.0)
+        #[arg(long)]
+        version: Option<String>,
+    },
     /// Manage paired remote devices
     Devices {
         #[arg(long, default_value = "http://127.0.0.1:7337")]
@@ -505,8 +515,29 @@ async fn run(cmd: Commands, cfg_path: PathBuf) -> Result<(), String> {
                     None => println!("    [--] {bin:<10} not found in PATH"),
                 }
             }
+            let http = reqwest::Client::new();
+            match updater::check_latest_release(&http, None).await {
+                Ok(rel) => {
+                    let cur = env!("CARGO_PKG_VERSION");
+                    if updater::is_newer(&rel.tag_name, cur) {
+                        println!(
+                            "  [UP] update     v{cur} -> {} available (run `tokion-code update`)",
+                            rel.tag_name
+                        );
+                    } else {
+                        println!("  [OK] version    v{cur} (up to date)");
+                    }
+                }
+                Err(_) => {
+                    println!(
+                        "  [--] version    v{} (update check skipped/offline)",
+                        env!("CARGO_PKG_VERSION")
+                    );
+                }
+            }
             Ok(())
         }
+        Commands::Update { check, version } => updater::perform_self_update(check, version).await,
         Commands::Devices { daemon_url, action } => {
             let cfg = DaemonConfig::load_or_create(&cfg_path).map_err(|e| e.to_string())?;
             let base = daemon_url.trim_end_matches('/');
