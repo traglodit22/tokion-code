@@ -261,8 +261,11 @@ impl SessionStore {
 
     pub fn clear_messages(&self, session_id: &str) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|_| "sqlite mutex poisoned")?;
-        conn.execute("DELETE FROM messages WHERE session_id = ?1", params![session_id])
-            .map_err(|e| e.to_string())?;
+        conn.execute(
+            "DELETE FROM messages WHERE session_id = ?1",
+            params![session_id],
+        )
+        .map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -283,7 +286,8 @@ impl SessionStore {
             let rows = stmt
                 .query_map(params![session_id], |r| r.get(0))
                 .map_err(|e| e.to_string())?;
-            rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?
         };
         if seqs.len() <= keep_recent {
             return Ok(0);
@@ -320,8 +324,11 @@ impl SessionStore {
     ) -> Result<(), String> {
         let mut conn = self.conn.lock().map_err(|_| "sqlite mutex poisoned")?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
-        tx.execute("DELETE FROM messages WHERE session_id = ?1", params![session_id])
-            .map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM messages WHERE session_id = ?1",
+            params![session_id],
+        )
+        .map_err(|e| e.to_string())?;
         let now = Utc::now().to_rfc3339();
         for (idx, (role, content_json)) in messages.iter().enumerate() {
             let id = Uuid::new_v4().to_string();
@@ -553,13 +560,20 @@ mod tests {
         store
             .replace_messages_for_compaction(
                 "s-1",
-                &[("user".into(), r#"[{"type":"text","text":"summary"}]"#.into())],
+                &[(
+                    "user".into(),
+                    r#"[{"type":"text","text":"summary"}]"#.into(),
+                )],
             )
             .unwrap();
         assert_eq!(store.load_messages("s-1").unwrap().len(), 1);
 
         let cp = store
-            .save_checkpoint("s-1", "0123456789abcdef0123456789abcdef01234567", "before edit")
+            .save_checkpoint(
+                "s-1",
+                "0123456789abcdef0123456789abcdef01234567",
+                "before edit",
+            )
             .unwrap();
         assert_eq!(store.list_checkpoints("s-1").unwrap().len(), 1);
         assert!(store.get_checkpoint("s-1", &cp.id).unwrap().is_some());

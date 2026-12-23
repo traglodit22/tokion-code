@@ -54,7 +54,9 @@ fn is_global_ipv6(ip: Ipv6Addr) -> bool {
 pub async fn resolve_and_validate_url(url: &Url) -> Result<(String, SocketAddr), String> {
     let scheme = url.scheme();
     if scheme != "http" && scheme != "https" {
-        return Err(format!("unsupported URL scheme '{scheme}'; only http/https allowed"));
+        return Err(format!(
+            "unsupported URL scheme '{scheme}'; only http/https allowed"
+        ));
     }
     let host = url
         .host_str()
@@ -90,7 +92,10 @@ pub async fn resolve_and_validate_url(url: &Url) -> Result<(String, SocketAddr),
     }
     for addr in &addrs {
         if !is_global_ip(addr.ip()) {
-            return Err(format!("blocked non-global resolved IP {} for {host}", addr.ip()));
+            return Err(format!(
+                "blocked non-global resolved IP {} for {host}",
+                addr.ip()
+            ));
         }
     }
     Ok((host, addrs[0]))

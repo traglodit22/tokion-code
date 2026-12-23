@@ -359,7 +359,10 @@ impl AppContext {
 
         // Only inject API keys into known coding-agent binaries, not arbitrary shells.
         let inject_keys = match agent {
-            AgentKind::Native | AgentKind::ClaudeCode | AgentKind::CodexCli | AgentKind::OpenCode => true,
+            AgentKind::Native
+            | AgentKind::ClaudeCode
+            | AgentKind::CodexCli
+            | AgentKind::OpenCode => true,
             AgentKind::Pty => command
                 .as_ref()
                 .and_then(|argv| argv.first())
@@ -430,15 +433,13 @@ impl AppContext {
         initial_prompt: Option<String>,
         events_tx: mpsc::Sender<DaemonEvent>,
     ) -> Result<AgentHandle, String> {
-        let model_name = model
-            .filter(|m| !m.trim().is_empty())
-            .unwrap_or_else(|| {
-                if cfg.default_model.trim().is_empty() {
-                    "claude-sonnet-5.5".to_string()
-                } else {
-                    cfg.default_model.trim().to_string()
-                }
-            });
+        let model_name = model.filter(|m| !m.trim().is_empty()).unwrap_or_else(|| {
+            if cfg.default_model.trim().is_empty() {
+                "claude-sonnet-5.5".to_string()
+            } else {
+                cfg.default_model.trim().to_string()
+            }
+        });
         let provider = ProviderConfig {
             openai_base_url: cfg.openai_base_url().to_string(),
             anthropic_base_url: cfg.anthropic_base_url().to_string(),
@@ -486,7 +487,11 @@ impl AppContext {
         Ok(AgentHandle::new(ctrl_tx))
     }
 
-    async fn ensure_handle(&self, session_id: &str, require_native: bool) -> Result<AgentHandle, String> {
+    async fn ensure_handle(
+        &self,
+        session_id: &str,
+        require_native: bool,
+    ) -> Result<AgentHandle, String> {
         let _resume_guard = self.resume_lock.lock().await;
         let maybe_summary = {
             let guard = self.sessions.lock().await;

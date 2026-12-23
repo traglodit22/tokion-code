@@ -53,10 +53,7 @@ impl WorkspaceGuard {
         let canon = std::fs::canonicalize(&candidate)
             .map_err(|e| format!("path not accessible ({}): {e}", candidate.display()))?;
         if !canon.starts_with(&self.root) {
-            return Err(format!(
-                "path '{}' escapes workspace root",
-                raw.trim()
-            ));
+            return Err(format!("path '{}' escapes workspace root", raw.trim()));
         }
         Ok(canon)
     }

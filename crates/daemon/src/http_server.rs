@@ -16,9 +16,7 @@ use qrcode::QrCode;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use subtle::ConstantTimeEq;
-use tokion_code_protocol::{
-    AgentKind, AgentMode, ApprovalDecision, ClientCommand, CronJobSummary,
-};
+use tokion_code_protocol::{AgentKind, AgentMode, ApprovalDecision, ClientCommand, CronJobSummary};
 
 use crate::session::AppContext;
 
@@ -227,7 +225,11 @@ async fn session_messages(
     }
     match ctx.session_messages(&id).await {
         Ok(messages) => Json(json!({ "messages": messages })).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e })),
+        )
+            .into_response(),
     }
 }
 
@@ -241,7 +243,11 @@ async fn session_checkpoints(
     }
     match ctx.list_checkpoints(&id).await {
         Ok(checkpoints) => Json(json!({ "checkpoints": checkpoints })).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e })),
+        )
+            .into_response(),
     }
 }
 

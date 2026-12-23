@@ -263,7 +263,8 @@ pub async fn stream_chat(
                     }
                     if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
                         for tc in tcs {
-                            let idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                            let idx =
+                                tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                             let entry = tool_acc.entry(idx).or_default();
                             if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
                                 if !id.is_empty() {
@@ -398,7 +399,9 @@ mod tests {
             .respond_with(
                 ResponseTemplate::new(200)
                     .insert_header("content-type", "text/event-stream")
-                    .set_body_string("data: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n\n"),
+                    .set_body_string(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n\n",
+                    ),
             )
             .mount(&server)
             .await;

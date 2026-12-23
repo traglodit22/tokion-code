@@ -76,10 +76,7 @@ impl McpManager {
                     }
                 } else if let Some(map) = val.get("mcpServers").and_then(|v| v.as_object()) {
                     for (name, v) in map {
-                        let command = v
-                            .get("command")
-                            .and_then(|x| x.as_str())
-                            .map(String::from);
+                        let command = v.get("command").and_then(|x| x.as_str()).map(String::from);
                         let url = v.get("url").and_then(|x| x.as_str()).map(String::from);
                         let args: Vec<String> = v
                             .get("args")
@@ -175,7 +172,10 @@ impl McpManager {
                 let scheme = parsed.scheme();
                 let host_lc = parsed.host_str().unwrap_or("").to_ascii_lowercase();
                 let is_local_http = scheme == "http"
-                    && matches!(host_lc.as_str(), "127.0.0.1" | "localhost" | "[::1]" | "::1");
+                    && matches!(
+                        host_lc.as_str(),
+                        "127.0.0.1" | "localhost" | "[::1]" | "::1"
+                    );
                 if scheme != "https" && !is_local_http {
                     return Err("http MCP server requires https:// or localhost URL".to_string());
                 }
@@ -299,7 +299,11 @@ fn sanitize_ident(s: &str) -> String {
     }
 }
 
-async fn stdio_notify(conn: &Arc<Mutex<StdioConn>>, method: &str, params: Value) -> Result<(), String> {
+async fn stdio_notify(
+    conn: &Arc<Mutex<StdioConn>>,
+    method: &str,
+    params: Value,
+) -> Result<(), String> {
     let mut g = conn.lock().await;
     let msg = json!({ "jsonrpc": "2.0", "method": method, "params": params });
     let mut line = serde_json::to_string(&msg).map_err(|e| e.to_string())?;

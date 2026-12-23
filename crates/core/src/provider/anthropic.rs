@@ -28,7 +28,10 @@ pub fn build_anthropic_payload(
                 ContentBlock::Text { text } if !text.is_empty() => {
                     content.push(json!({ "type": "text", "text": text }));
                 }
-                ContentBlock::Thinking { thinking, signature } if !thinking.is_empty() => {
+                ContentBlock::Thinking {
+                    thinking,
+                    signature,
+                } if !thinking.is_empty() => {
                     let mut obj = json!({ "type": "thinking", "thinking": thinking });
                     if let Some(sig) = signature {
                         obj["signature"] = json!(sig);
@@ -192,7 +195,9 @@ pub async fn stream_messages(
         }
     }
     let Some(resp) = resp_opt else {
-        return Err(format!("Anthropic provider failed after retries: {last_err}"));
+        return Err(format!(
+            "Anthropic provider failed after retries: {last_err}"
+        ));
     };
 
     let mut stream = resp.bytes_stream();
@@ -283,7 +288,8 @@ pub async fn stream_messages(
                             "text_delta" => {
                                 if let Some(t) = delta.get("text").and_then(|v| v.as_str()) {
                                     if !t.is_empty() {
-                                        let _ = tx.send(StreamEvent::TextDelta(t.to_string())).await;
+                                        let _ =
+                                            tx.send(StreamEvent::TextDelta(t.to_string())).await;
                                     }
                                 }
                             }
@@ -411,8 +417,7 @@ mod tests {
             max_tokens: 4096,
             thinking_budget: Some(1024),
         };
-        let payload =
-            build_anthropic_payload(&cfg, "sys", &[LlmMessage::user_text("hi")], &[]);
+        let payload = build_anthropic_payload(&cfg, "sys", &[LlmMessage::user_text("hi")], &[]);
         assert_eq!(payload["system"][0]["cache_control"]["type"], "ephemeral");
         assert_eq!(
             payload["messages"][0]["content"][0]["cache_control"]["type"],

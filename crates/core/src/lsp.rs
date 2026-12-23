@@ -158,7 +158,10 @@ async fn run_lsp_check(
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             if uri == file_uri {
-                if let Some(diags) = msg.pointer("/params/diagnostics").and_then(|v| v.as_array()) {
+                if let Some(diags) = msg
+                    .pointer("/params/diagnostics")
+                    .and_then(|v| v.as_array())
+                {
                     for d in diags.iter().take(10) {
                         let sev = d.get("severity").and_then(|v| v.as_u64()).unwrap_or(1);
                         if sev > 2 {

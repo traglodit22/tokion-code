@@ -163,9 +163,7 @@ pub fn estimate_tokens(messages: &[LlmMessage]) -> usize {
             chars += match b {
                 ContentBlock::Text { text } => text.len(),
                 ContentBlock::Thinking { thinking, .. } => thinking.len(),
-                ContentBlock::ToolUse { name, input, .. } => {
-                    name.len() + input.to_string().len()
-                }
+                ContentBlock::ToolUse { name, input, .. } => name.len() + input.to_string().len(),
                 ContentBlock::ToolResult { content, .. } => content.len(),
             };
         }
@@ -256,9 +254,7 @@ pub async fn compact_history(
     }
     let preview: String = trimmed.chars().take(240).collect();
 
-    let summary_msg = LlmMessage::user_text(format!(
-        "[Compacted conversation summary]\n{trimmed}"
-    ));
+    let summary_msg = LlmMessage::user_text(format!("[Compacted conversation summary]\n{trimmed}"));
     let summary_json = serde_json::to_string(&summary_msg.blocks).map_err(|e| e.to_string())?;
     let deleted = store.compact_before(session_id, recent.len(), &summary_json)?;
 

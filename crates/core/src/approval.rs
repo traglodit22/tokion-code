@@ -78,7 +78,10 @@ pub fn classify_command_risk(
     // Write/edit on sensitive credential files is always High risk.
     if matches!(tool.as_str(), "write" | "edit" | "write_file" | "edit_file") {
         if is_sensitive_path_str(command_or_args) {
-            return (ApprovalRisk::High, "Modifying sensitive credential/key file");
+            return (
+                ApprovalRisk::High,
+                "Modifying sensitive credential/key file",
+            );
         }
         return (ApprovalRisk::Low, "Workspace file modification");
     }
@@ -89,7 +92,10 @@ pub fn classify_command_risk(
         "read" | "read_file" | "glob" | "grep" | "list" | "ls" | "view" | "search" | "todo"
     ) {
         if is_sensitive_path_str(command_or_args) {
-            return (ApprovalRisk::High, "Access to sensitive credential/key file");
+            return (
+                ApprovalRisk::High,
+                "Access to sensitive credential/key file",
+            );
         }
         return (ApprovalRisk::Low, "Read-only inspection");
     }
