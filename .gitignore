@@ -1,4 +1,8 @@
 /target
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/gen/
+apps/ui/dist/
+node_modules/
 *.bak
 *.bak.*
 .env

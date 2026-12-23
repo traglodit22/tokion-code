@@ -9,6 +9,7 @@ Open-source Rust AI coding agent & meta-harness (OpenCode-grade native engine + 
 ## Features (v0.2)
 
 - **Native Rust agent engine (`crates/core`):** direct SSE streaming for **Anthropic Messages** (prompt caching + extended thinking + signatures) and **OpenAI Chat Completions** (multi-chunk `tool_calls` + `reasoning_content` + cached tokens).
+- **Cross-platform Desktop App (`apps/desktop`, Tauri v2) + shared React/TS/Vite UI (`apps/ui`):** native `.dmg` (macOS arm64/x64), `.msi`/`.exe` (Windows x64), and `.AppImage`/`.deb` (Linux x64) talking directly to `tokion-code-core` (and works in browsers via `WebDaemonTransport`).
 - **Rich terminal TUI (`crates/tui`, `ratatui`):** streaming markdown & diff rendering, `BUILD` / `PLAN` / `REVIEW` modes (`Tab`), model picker (`Ctrl+P`), persistent SQLite session switcher (`Ctrl+S`), live git diff (`Ctrl+D`), collapsible sidebar (`Ctrl+B`), approval modal (`Y`/`A`/`N`), and UTF-8/Cyrillic-safe composer.
 - **Fast built-in tools:** `read`, `write`, `edit` (atomic + unified diff + permission preservation), `ls`, `glob`, `grep` (symlink-safe + skips sensitive files), `bash` (`env_clear()` allowlist + Unix process-group kill), SSRF-hardened `web_fetch`, `todo`, and read-only `subagent`.
 - **SQLite persistence & non-destructive undo:** sessions, messages, checkpoints (temp `GIT_INDEX_FILE` — never touches your real `.git/index`), and compaction preserving `ToolUse`/`ToolResult` pairs.
@@ -46,6 +47,10 @@ tokion-code run "Explain the architecture of this repo"
 
 # 5. Run 24/7 daemon (local Web/PWA + optional E2E relay & Telegram bridge)
 tokion-code serve --workspace ~/projects/my-app
+
+# 6. Build or run Desktop App (Tauri v2 + React/TS/Vite)
+pnpm --dir apps/ui install && pnpm --dir apps/desktop install
+pnpm --dir apps/desktop tauri dev
 ```
 
 ---
