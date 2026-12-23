@@ -19,6 +19,7 @@ use qrcode::render::unicode;
 use qrcode::QrCode;
 use tokion_code_core::{detect_lsp_servers, run_oneshot, ProviderConfig};
 use tokion_code_protocol::{AgentMode, ApprovalPolicy};
+use tokion_code_tui::{run_tui, TuiConfig};
 use tracing_subscriber::EnvFilter;
 
 use crate::adapters::check_binary_available;
@@ -39,7 +40,7 @@ struct Cli {
     config: Option<PathBuf>,
 
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Clone, ValueEnum)]
@@ -51,6 +52,17 @@ enum ProviderArg {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Launch the interactive OpenCode-grade terminal UI (default when no subcommand is given)
+    Tui {
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long, default_value = "build")]
+        mode: String,
+        #[arg(long)]
+        policy: Option<String>,
+    },
     /// Configure API provider (apirf | tokion | custom BYOK) and validate key
     Login {
         #[arg(long, value_enum, default_value = "apirf")]
@@ -146,14 +158,99 @@ async fn main() {
         }
     };
 
-    if let Err(e) = run(cli.command, cfg_path).await {
+    let cmd = cli.command.unwrap_or(Commands::Tui {
+        workspace: None,
+        model: None,
+        mode: "build".to_string(),
+        policy: None,
+    });
+    if let Err(e) = run(cmd, cfg_path).await {
         eprintln!("Error: {e}");
         std::process::exit(1);
     }
 }
 
+fn resolve_api_key(cfg_key: &str) -> String {
+    let trimmed = cfg_key.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    // Never forward unrelated OPENAI_API_KEY / ANTHROPIC_AUTH_TOKEN to apirf.ru/tokion.io.
+    std::env::var("TOKION_API_KEY")
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
+fn parse_mode_str(mode: &str) -> Result<AgentMode, String> {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "build" => Ok(AgentMode::Build),
+        "plan" => Ok(AgentMode::Plan),
+        "review" => Ok(AgentMode::Review),
+        other => Err(format!(
+            "invalid --mode '{other}'; expected one of: build, plan, review"
+        )),
+    }
+}
+
+fn parse_policy_opt(
+    policy: Option<&str>,
+    fallback: ApprovalPolicy,
+) -> Result<ApprovalPolicy, String> {
+    match policy {
+        None => Ok(fallback),
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "always_ask" | "always-ask" => Ok(ApprovalPolicy::AlwaysAsk),
+            "auto_approve" | "auto-approve" => Ok(ApprovalPolicy::AutoApprove),
+            "safe" => Ok(ApprovalPolicy::Safe),
+            other => Err(format!(
+                "invalid --policy '{other}'; expected one of: safe, always_ask, auto_approve"
+            )),
+        },
+    }
+}
+
 async fn run(cmd: Commands, cfg_path: PathBuf) -> Result<(), String> {
     match cmd {
+        Commands::Tui {
+            workspace,
+            model,
+            mode,
+            policy,
+        } => {
+            let cfg = DaemonConfig::load_or_create(&cfg_path).map_err(|e| e.to_string())?;
+            let ws = workspace
+                .or_else(|| std::env::current_dir().ok())
+                .ok_or_else(|| "could not determine workspace directory".to_string())?;
+            let initial_mode = parse_mode_str(&mode)?;
+            let approval_policy = parse_policy_opt(policy.as_deref(), cfg.approval_policy)?;
+            let model_name = model.unwrap_or_else(|| {
+                if cfg.default_model.trim().is_empty() {
+                    "claude-sonnet-5.5".into()
+                } else {
+                    cfg.default_model.clone()
+                }
+            });
+            let provider = ProviderConfig {
+                openai_base_url: cfg.openai_base_url().to_string(),
+                anthropic_base_url: cfg.anthropic_base_url().to_string(),
+                api_key: resolve_api_key(&cfg.api_key),
+                model: model_name,
+                max_tokens: 8192,
+                thinking_budget: cfg.thinking_budget,
+            };
+            let db_path = config::default_db_path(&cfg_path);
+            run_tui(TuiConfig {
+                workspace: ws,
+                provider,
+                initial_mode,
+                approval_policy,
+                mcp_servers: cfg.mcp_servers,
+                lsp_enabled: cfg.lsp_enabled,
+                db_path,
+            })
+            .await
+        }
         Commands::Login {
             provider,
             api_key,
@@ -320,17 +417,8 @@ async fn run(cmd: Commands, cfg_path: PathBuf) -> Result<(), String> {
             let ws = workspace
                 .or_else(|| std::env::current_dir().ok())
                 .ok_or_else(|| "could not determine workspace directory".to_string())?;
-            let eff_mode = match mode.trim().to_ascii_lowercase().as_str() {
-                "plan" => AgentMode::Plan,
-                "review" => AgentMode::Review,
-                _ => AgentMode::Build,
-            };
-            let eff_policy = match policy.as_deref().unwrap_or("").trim().to_ascii_lowercase().as_str() {
-                "always_ask" | "always-ask" => ApprovalPolicy::AlwaysAsk,
-                "auto_approve" | "auto-approve" => ApprovalPolicy::AutoApprove,
-                "safe" => ApprovalPolicy::Safe,
-                _ => cfg.approval_policy,
-            };
+            let eff_mode = parse_mode_str(&mode)?;
+            let eff_policy = parse_policy_opt(policy.as_deref(), cfg.approval_policy)?;
             let model_name = model.unwrap_or_else(|| {
                 if cfg.default_model.trim().is_empty() {
                     "claude-sonnet-5.5".into()
@@ -341,7 +429,7 @@ async fn run(cmd: Commands, cfg_path: PathBuf) -> Result<(), String> {
             let provider = ProviderConfig {
                 openai_base_url: cfg.openai_base_url().to_string(),
                 anthropic_base_url: cfg.anthropic_base_url().to_string(),
-                api_key: cfg.api_key,
+                api_key: resolve_api_key(&cfg.api_key),
                 model: model_name,
                 max_tokens: 8192,
                 thinking_budget: cfg.thinking_budget,
@@ -392,7 +480,10 @@ async fn run(cmd: Commands, cfg_path: PathBuf) -> Result<(), String> {
                         &c.default_model
                     }
                 );
-                println!("  [OK] mcp        {} server(s) configured", c.mcp_servers.len());
+                println!(
+                    "  [OK] mcp        {} server(s) configured",
+                    c.mcp_servers.len()
+                );
                 println!("  [OK] devices    {} paired", c.paired_devices.len());
             } else {
                 println!(

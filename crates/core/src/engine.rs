@@ -66,6 +66,18 @@ pub struct NativeAgentHandle {
 }
 
 impl NativeAgentHandle {
+    pub fn try_send(&self, cmd: NativeAgentControl) -> Result<(), String> {
+        if matches!(cmd, NativeAgentControl::Cancel) {
+            self.cancel_requested.store(true, Ordering::Release);
+            if let Ok(g) = self.cancel.lock() {
+                g.cancel();
+            }
+        }
+        self.tx
+            .try_send(cmd)
+            .map_err(|e| format!("native agent command rejected: {e}"))
+    }
+
     pub async fn send(&self, cmd: NativeAgentControl) -> Result<(), String> {
         if matches!(cmd, NativeAgentControl::Cancel) {
             self.cancel_requested.store(true, Ordering::Release);
@@ -192,7 +204,9 @@ pub fn spawn_native_agent(cfg: NativeAgentConfig) -> Result<NativeAgentHandle, S
                 }
                 NativeAgentControl::UndoCheckpoint(cp_id) => {
                     match perform_undo(&cfg, guard.root(), &cp_id).await {
-                        Ok(msg) => emit_text(&cfg.events_tx, &cfg.session_id, &format!("{msg}\n")).await,
+                        Ok(msg) => {
+                            emit_text(&cfg.events_tx, &cfg.session_id, &format!("{msg}\n")).await
+                        }
                         Err(e) => {
                             let _ = cfg
                                 .events_tx
@@ -205,8 +219,14 @@ pub fn spawn_native_agent(cfg: NativeAgentConfig) -> Result<NativeAgentHandle, S
                     }
                 }
                 NativeAgentControl::Compact => {
-                    match compact_history(&http, &provider, &cfg.store, &cfg.session_id, &mut history)
-                        .await
+                    match compact_history(
+                        &http,
+                        &provider,
+                        &cfg.store,
+                        &cfg.session_id,
+                        &mut history,
+                    )
+                    .await
                     {
                         Ok((removed, preview)) => {
                             let _ = cfg
@@ -317,7 +337,12 @@ async fn run_user_input(
                         mode: *mode,
                     })
                     .await;
-                emit_text(&cfg.events_tx, &cfg.session_id, "Switched to PLAN mode (read-only).\n").await;
+                emit_text(
+                    &cfg.events_tx,
+                    &cfg.session_id,
+                    "Switched to PLAN mode (read-only).\n",
+                )
+                .await;
                 return;
             }
             "/build" => {
@@ -329,7 +354,12 @@ async fn run_user_input(
                         mode: *mode,
                     })
                     .await;
-                emit_text(&cfg.events_tx, &cfg.session_id, "Switched to BUILD mode (read/write).\n").await;
+                emit_text(
+                    &cfg.events_tx,
+                    &cfg.session_id,
+                    "Switched to BUILD mode (read/write).\n",
+                )
+                .await;
                 return;
             }
             "/review" => {
@@ -341,7 +371,12 @@ async fn run_user_input(
                         mode: *mode,
                     })
                     .await;
-                emit_text(&cfg.events_tx, &cfg.session_id, "Switched to REVIEW mode (read-only).\n").await;
+                emit_text(
+                    &cfg.events_tx,
+                    &cfg.session_id,
+                    "Switched to REVIEW mode (read-only).\n",
+                )
+                .await;
                 return;
             }
             "/compact" => {
@@ -363,7 +398,12 @@ async fn run_user_input(
                         .await;
                     }
                     Err(e) => {
-                        emit_text(&cfg.events_tx, &cfg.session_id, &format!("Compact error: {e}\n")).await;
+                        emit_text(
+                            &cfg.events_tx,
+                            &cfg.session_id,
+                            &format!("Compact error: {e}\n"),
+                        )
+                        .await;
                     }
                 }
                 return;
@@ -376,11 +416,25 @@ async fn run_user_input(
                     .and_then(|v| v.into_iter().next());
                 if let Some(cp) = latest {
                     match perform_undo(cfg, guard.root(), &cp.id).await {
-                        Ok(msg) => emit_text(&cfg.events_tx, &cfg.session_id, &format!("{msg}\n")).await,
-                        Err(e) => emit_text(&cfg.events_tx, &cfg.session_id, &format!("Undo failed: {e}\n")).await,
+                        Ok(msg) => {
+                            emit_text(&cfg.events_tx, &cfg.session_id, &format!("{msg}\n")).await
+                        }
+                        Err(e) => {
+                            emit_text(
+                                &cfg.events_tx,
+                                &cfg.session_id,
+                                &format!("Undo failed: {e}\n"),
+                            )
+                            .await
+                        }
                     }
                 } else {
-                    emit_text(&cfg.events_tx, &cfg.session_id, "No checkpoints found for this session.\n").await;
+                    emit_text(
+                        &cfg.events_tx,
+                        &cfg.session_id,
+                        "No checkpoints found for this session.\n",
+                    )
+                    .await;
                 }
                 return;
             }
@@ -388,7 +442,12 @@ async fn run_user_input(
                 match cfg.store.clear_messages(&cfg.session_id) {
                     Ok(()) => {
                         history.clear();
-                        emit_text(&cfg.events_tx, &cfg.session_id, "Session history cleared.\n").await;
+                        emit_text(
+                            &cfg.events_tx,
+                            &cfg.session_id,
+                            "Session history cleared.\n",
+                        )
+                        .await;
                     }
                     Err(e) => {
                         let _ = cfg
@@ -443,7 +502,10 @@ async fn run_user_input(
         match checkpoint::create_checkpoint(guard.root()).await {
             Ok(Some(tree_oid)) => {
                 let label: String = trimmed.chars().take(60).collect();
-                if let Ok(cp) = cfg.store.save_checkpoint(&cfg.session_id, &tree_oid, &label) {
+                if let Ok(cp) = cfg
+                    .store
+                    .save_checkpoint(&cfg.session_id, &tree_oid, &label)
+                {
                     let _ = cfg
                         .events_tx
                         .send(DaemonEvent::CheckpointCreated {
@@ -472,7 +534,8 @@ async fn run_user_input(
     };
     let mut all_tools: Vec<ToolSpec> = builtin_tool_specs(true);
     all_tools.extend(mcp_specs.iter().cloned());
-    let system_prompt = build_system_prompt(guard.root(), *mode, project_instructions, mcp_specs.len());
+    let system_prompt =
+        build_system_prompt(guard.root(), *mode, project_instructions, mcp_specs.len());
 
     let (total_in, total_out, total_cached) = totals;
     let mut final_status = SessionStatus::Completed;
@@ -651,9 +714,9 @@ async fn run_user_input(
         }
 
         // Parallelize pure read-only tool batches; run side-effecting calls sequentially.
-        let all_ro = tool_calls
-            .iter()
-            .all(|(_, name, input)| is_read_only_tool(name) && !input_targets_sensitive(guard, name, input));
+        let all_ro = tool_calls.iter().all(|(_, name, input)| {
+            is_read_only_tool(name) && !input_targets_sensitive(guard, name, input)
+        });
 
         let tctx = ToolContext {
             session_id: &cfg.session_id,
@@ -666,61 +729,72 @@ async fn run_user_input(
             cancel,
         };
 
-        let results: Vec<(String, String, bool, Option<PathBuf>)> = if all_ro && tool_calls.len() > 1 {
-            let tctx_ref = &tctx;
-            let futs = tool_calls.iter().map(|(id, name, input)| {
-                let id_c = id.clone();
-                let name_c = name.clone();
-                let input_c = input.clone();
-                async move {
-                    match execute_builtin_tool(tctx_ref, &name_c, &input_c).await {
-                        Ok((out, touched)) => (id_c, out, false, touched),
-                        Err(err) => (id_c, err, true, None),
-                    }
-                }
-            });
-            join_all(futs).await
-        } else {
-            let mut out_vec = Vec::with_capacity(tool_calls.len());
-            for (id, name, input) in &tool_calls {
-                if cancel.is_cancelled() {
-                    out_vec.push((id.clone(), "canceled".into(), true, None));
-                    continue;
-                }
-                let (content, is_error, touched) = if name == "subagent" {
-                    match run_readonly_subagent(http, provider, guard, project_instructions, &tctx, input)
-                        .await
-                    {
-                        Ok(txt) => (txt, false, None),
-                        Err(e) => (e, true, None),
-                    }
-                } else if mcp.is_mcp_tool(name) {
-                    if *mode != AgentMode::Build {
-                        (
-                            format!("MCP tools are disabled in {:?} mode; switch to /build", *mode),
-                            true,
-                            None,
-                        )
-                    } else {
-                        let preview: String = input.to_string().chars().take(300).collect();
-                        match gate_approval(&tctx, name, &preview).await {
-                            Ok(()) => match mcp.call_tool(name, input).await {
-                                Ok(txt) => (txt, false, None),
-                                Err(e) => (e, true, None),
-                            },
-                            Err(e) => (e, true, None),
+        let results: Vec<(String, String, bool, Option<PathBuf>)> =
+            if all_ro && tool_calls.len() > 1 {
+                let tctx_ref = &tctx;
+                let futs = tool_calls.iter().map(|(id, name, input)| {
+                    let id_c = id.clone();
+                    let name_c = name.clone();
+                    let input_c = input.clone();
+                    async move {
+                        match execute_builtin_tool(tctx_ref, &name_c, &input_c).await {
+                            Ok((out, touched)) => (id_c, out, false, touched),
+                            Err(err) => (id_c, err, true, None),
                         }
                     }
-                } else {
-                    match execute_builtin_tool(&tctx, name, input).await {
-                        Ok((txt, path)) => (txt, false, path),
-                        Err(e) => (e, true, None),
+                });
+                join_all(futs).await
+            } else {
+                let mut out_vec = Vec::with_capacity(tool_calls.len());
+                for (id, name, input) in &tool_calls {
+                    if cancel.is_cancelled() {
+                        out_vec.push((id.clone(), "canceled".into(), true, None));
+                        continue;
                     }
-                };
-                out_vec.push((id.clone(), content, is_error, touched));
-            }
-            out_vec
-        };
+                    let (content, is_error, touched) = if name == "subagent" {
+                        match run_readonly_subagent(
+                            http,
+                            provider,
+                            guard,
+                            project_instructions,
+                            &tctx,
+                            input,
+                        )
+                        .await
+                        {
+                            Ok(txt) => (txt, false, None),
+                            Err(e) => (e, true, None),
+                        }
+                    } else if mcp.is_mcp_tool(name) {
+                        if *mode != AgentMode::Build {
+                            (
+                                format!(
+                                    "MCP tools are disabled in {:?} mode; switch to /build",
+                                    *mode
+                                ),
+                                true,
+                                None,
+                            )
+                        } else {
+                            let preview: String = input.to_string().chars().take(300).collect();
+                            match gate_approval(&tctx, name, &preview).await {
+                                Ok(()) => match mcp.call_tool(name, input).await {
+                                    Ok(txt) => (txt, false, None),
+                                    Err(e) => (e, true, None),
+                                },
+                                Err(e) => (e, true, None),
+                            }
+                        }
+                    } else {
+                        match execute_builtin_tool(&tctx, name, input).await {
+                            Ok((txt, path)) => (txt, false, path),
+                            Err(e) => (e, true, None),
+                        }
+                    };
+                    out_vec.push((id.clone(), content, is_error, touched));
+                }
+                out_vec
+            };
 
         let mut modified_any = false;
         let mut tool_blocks = Vec::with_capacity(results.len());
@@ -762,7 +836,9 @@ async fn run_user_input(
 
     if hit_turn_limit && final_status == SessionStatus::Completed {
         final_status = SessionStatus::Failed;
-        final_reason = Some(format!("reached maximum agent turn limit ({MAX_AGENT_TURNS})"));
+        final_reason = Some(format!(
+            "reached maximum agent turn limit ({MAX_AGENT_TURNS})"
+        ));
     }
 
     let _ = cfg
@@ -900,7 +976,11 @@ async fn perform_undo(
         .ok_or_else(|| format!("checkpoint '{cp_id}' not found"))?;
     checkpoint::restore_checkpoint(workspace, &cp.tree_oid).await?;
     emit_git_diff(workspace, &cfg.session_id, &cfg.events_tx).await;
-    Ok(format!("Restored checkpoint {} ({})", &cp.id[..8.min(cp.id.len())], cp.label))
+    Ok(format!(
+        "Restored checkpoint {} ({})",
+        &cp.id[..8.min(cp.id.len())],
+        cp.label
+    ))
 }
 
 async fn emit_git_diff(
@@ -1022,10 +1102,18 @@ pub async fn run_oneshot(
                 print!("{text}");
                 let _ = std::io::Write::flush(&mut std::io::stdout());
             }
-            DaemonEvent::ToolCall { name, input_preview, .. } => {
+            DaemonEvent::ToolCall {
+                name,
+                input_preview,
+                ..
+            } => {
                 eprintln!("\n[tool] {name} {input_preview}");
             }
-            DaemonEvent::ToolResult { is_error, output_preview, .. } => {
+            DaemonEvent::ToolResult {
+                is_error,
+                output_preview,
+                ..
+            } => {
                 let tag = if is_error { "error" } else { "ok" };
                 let first = output_preview.lines().next().unwrap_or("");
                 eprintln!("[{tag}] {first}");
@@ -1180,7 +1268,13 @@ mod tests {
             .unwrap();
         let mut switched = false;
         while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv()).await {
-            if matches!(ev, DaemonEvent::ModeChanged { mode: AgentMode::Plan, .. }) {
+            if matches!(
+                ev,
+                DaemonEvent::ModeChanged {
+                    mode: AgentMode::Plan,
+                    ..
+                }
+            ) {
                 switched = true;
                 break;
             }

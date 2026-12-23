@@ -27,6 +27,7 @@ subtle = "2.6"
 thiserror = "2.0"
 tokion-code-core = { path = "../core" }
 tokion-code-protocol = { path = "../protocol" }
+tokion-code-tui = { path = "../tui" }
 tokio = { version = "1.42", features = ["full"] }
 tokio-util = "0.7"
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }

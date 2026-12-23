@@ -22,6 +22,9 @@ jobs:
           - target: aarch64-apple-darwin
             os: macos-latest
             bin: tokion-code
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            bin: tokion-code
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             bin: tokion-code.exe
@@ -37,19 +40,45 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
       - name: Build release binary
         env:
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-        run: cargo build --release --package tokion-code --target ${{ matrix.target }}
-      - name: Package (Unix)
+        run: cargo build --locked --release --package tokion-code --target ${{ matrix.target }}
+      - name: Package & checksum (Unix)
         if: runner.os != 'Windows'
         run: |
-          tar -C target/${{ matrix.target }}/release -czf tokion-code-${{ matrix.target }}.tar.gz ${{ matrix.bin }}
-      - name: Package (Windows)
+          mkdir -p dist
+          ARCHIVE="dist/tokion-code-${{ matrix.target }}.tar.gz"
+          tar -C target/${{ matrix.target }}/release -czf "$ARCHIVE" ${{ matrix.bin }}
+          cd dist
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "tokion-code-${{ matrix.target }}.tar.gz" > "tokion-code-${{ matrix.target }}.tar.gz.sha256"
+          else
+            shasum -a 256 "tokion-code-${{ matrix.target }}.tar.gz" > "tokion-code-${{ matrix.target }}.tar.gz.sha256"
+          fi
+      - name: Package & checksum (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          Compress-Archive -Path target/${{ matrix.target }}/release/${{ matrix.bin }} -DestinationPath tokion-code-${{ matrix.target }}.zip
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          $name = "tokion-code-${{ matrix.target }}.zip"
+          $archive = "dist/$name"
+          Compress-Archive -Path "target/${{ matrix.target }}/release/${{ matrix.bin }}" -DestinationPath $archive -Force
+          $hash = (Get-FileHash -Path $archive -Algorithm SHA256).Hash.ToLower()
+          "$hash  $name" | Out-File -FilePath "$archive.sha256" -Encoding ascii -NoNewline
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
       - uses: softprops/action-gh-release@v2
         with:
-          files: |
-            tokion-code-*.tar.gz
-            tokion-code-*.zip
+          files: dist/*

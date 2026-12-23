@@ -95,7 +95,8 @@ pub fn builtin_tool_specs(include_subagent: bool) -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "grep".into(),
-            description: "Search file contents with a regular expression while respecting .gitignore.".into(),
+            description:
+                "Search file contents with a regular expression while respecting .gitignore.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -109,7 +110,8 @@ pub fn builtin_tool_specs(include_subagent: bool) -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "bash".into(),
-            description: "Execute a shell command inside the workspace (subject to approval policy).".into(),
+            description:
+                "Execute a shell command inside the workspace (subject to approval policy).".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -143,7 +145,8 @@ pub fn builtin_tool_specs(include_subagent: bool) -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "web_fetch".into(),
-            description: "Fetch a public HTTP/HTTPS URL and return cleaned text (SSRF-protected).".into(),
+            description: "Fetch a public HTTP/HTTPS URL and return cleaned text (SSRF-protected)."
+                .into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -157,7 +160,8 @@ pub fn builtin_tool_specs(include_subagent: bool) -> Vec<ToolSpec> {
     if include_subagent {
         tools.push(ToolSpec {
             name: "subagent".into(),
-            description: "Spawn a bounded read-only sub-agent to explore or review the codebase.".into(),
+            description: "Spawn a bounded read-only sub-agent to explore or review the codebase."
+                .into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -240,7 +244,7 @@ pub async fn execute_builtin_tool(
             let raw = req_str(input, "path")?;
             let path = ctx.guard.resolve_read(raw)?;
             let rel = ctx.guard.display_rel(&path);
-            if ctx.guard.is_sensitive(&path) {
+            if ctx.policy == ApprovalPolicy::AlwaysAsk || ctx.guard.is_sensitive(&path) {
                 gate_approval(ctx, "read", &rel).await?;
             }
             let offset = input
@@ -266,13 +270,16 @@ pub async fn execute_builtin_tool(
             let content = req_str(input, "content")?;
             let path = ctx.guard.resolve_write(raw)?;
             let rel = ctx.guard.display_rel(&path);
-            if ctx.guard.is_sensitive(&path) {
+            if ctx.policy == ApprovalPolicy::AlwaysAsk || ctx.guard.is_sensitive(&path) {
                 gate_approval(ctx, "write", &rel).await?;
             }
             let old = std::fs::read_to_string(&path).unwrap_or_default();
             atomic_write(&path, content)?;
             let diff = unified_diff(&rel, &old, content);
-            Ok((format!("Wrote {rel} ({} bytes)\n{diff}", content.len()), Some(path)))
+            Ok((
+                format!("Wrote {rel} ({} bytes)\n{diff}", content.len()),
+                Some(path),
+            ))
         }
         "edit" => {
             if ctx.mode != AgentMode::Build {
@@ -293,7 +300,7 @@ pub async fn execute_builtin_tool(
             }
             let path = ctx.guard.resolve_write(raw)?;
             let rel = ctx.guard.display_rel(&path);
-            if ctx.guard.is_sensitive(&path) {
+            if ctx.policy == ApprovalPolicy::AlwaysAsk || ctx.guard.is_sensitive(&path) {
                 gate_approval(ctx, "edit", &rel).await?;
             }
             let old = std::fs::read_to_string(&path)
@@ -314,7 +321,10 @@ pub async fn execute_builtin_tool(
             };
             atomic_write(&path, &updated)?;
             let diff = unified_diff(&rel, &old, &updated);
-            Ok((format!("Edited {rel} ({count} replacement(s))\n{diff}"), Some(path)))
+            Ok((
+                format!("Edited {rel} ({count} replacement(s))\n{diff}"),
+                Some(path),
+            ))
         }
         "ls" => {
             let raw = input.get("path").and_then(|v| v.as_str()).unwrap_or("");
@@ -408,7 +418,8 @@ fn req_str<'a>(val: &'a Value, key: &str) -> Result<&'a str, String> {
 }
 
 fn read_file_lines(path: &Path, offset: usize, limit: usize) -> Result<String, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let bytes =
+        std::fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
     let probe = &bytes[..bytes.len().min(8192)];
     if probe.contains(&0) {
         return Err("file appears to be binary".into());
@@ -416,7 +427,12 @@ fn read_file_lines(path: &Path, offset: usize, limit: usize) -> Result<String, S
     let text = String::from_utf8_lossy(&bytes);
     let mut out = String::new();
     let total = text.lines().count();
-    for (idx, line) in text.lines().enumerate().skip(offset.saturating_sub(1)).take(limit) {
+    for (idx, line) in text
+        .lines()
+        .enumerate()
+        .skip(offset.saturating_sub(1))
+        .take(limit)
+    {
         let formatted = format!("{:>5}\t{line}\n", idx + 1);
         if out.len() + formatted.len() > MAX_READ_BYTES {
             out.push_str("…[output truncated at 64 KiB]\n");
@@ -437,9 +453,7 @@ fn atomic_write(path: &Path, content: &str) -> Result<(), String> {
     let existing_perms = std::fs::metadata(path).ok().map(|m| m.permissions());
     let tmp = path.with_file_name(format!(
         ".{}.tokion-tmp-{}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("file"),
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
         uuid::Uuid::new_v4().simple()
     ));
     std::fs::write(&tmp, content.as_bytes()).map_err(|e| e.to_string())?;
@@ -501,7 +515,10 @@ fn run_glob(guard: &WorkspaceGuard, base: &Path, pattern: &str) -> Result<String
         .map_err(|e| format!("invalid glob pattern: {e}"))?
         .compile_matcher();
     let mut results = Vec::new();
-    let walker = WalkBuilder::new(base).hidden(false).follow_links(false).build();
+    let walker = WalkBuilder::new(base)
+        .hidden(false)
+        .follow_links(false)
+        .build();
     for dent in walker.flatten() {
         if dent.file_type().map(|ft| ft.is_symlink()).unwrap_or(true) {
             continue;
@@ -555,7 +572,10 @@ fn run_grep(
 
     let mut out = String::new();
     let mut matches = 0usize;
-    let walker = WalkBuilder::new(base).hidden(false).follow_links(false).build();
+    let walker = WalkBuilder::new(base)
+        .hidden(false)
+        .follow_links(false)
+        .build();
     for dent in walker.flatten() {
         if dent.file_type().map(|ft| ft.is_symlink()).unwrap_or(true) {
             continue;
@@ -685,7 +705,9 @@ async fn run_bash(
         }
     }
 
-    let mut child = cmd.spawn().map_err(|e| format!("failed to spawn shell: {e}"))?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn shell: {e}"))?;
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
 
