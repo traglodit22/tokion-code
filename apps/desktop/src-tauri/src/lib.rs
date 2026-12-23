@@ -1,6 +1,7 @@
 //! Tauri v2 desktop bridge for `tokion-code-core`.
 
 pub mod config;
+pub mod pty;
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
@@ -30,9 +31,12 @@ use tokion_code_core::provider::{
     ImageAttachment, MAX_IMAGES_PER_PROMPT,
 };
 use tokion_code_core::storage::SessionStore;
+use tokion_code_core::worktree::{
+    create_worktree as wt_create, list_worktrees as wt_list, remove_worktree as wt_remove,
+};
 use tokion_code_protocol::{
     AgentKind, AgentMode, ApprovalDecision, CheckpointInfo, DaemonEvent, ModelInfo, SessionMessage,
-    SessionStatus, SessionSummary, TodoItem,
+    SessionStatus, SessionSummary, TodoItem, WorktreeInfo,
 };
 use uuid::Uuid;
 
@@ -187,9 +191,12 @@ pub struct DesktopState {
     sessions: Mutex<HashMap<String, SessionSummary>>,
     handles: Mutex<HashMap<String, NativeAgentHandle>>,
     term_cancels: Mutex<HashMap<String, CancellationToken>>,
+    pending_device_auth: Mutex<HashMap<String, (ProviderPreset, String, u64)>>,
+    pty: pty::PtyManager,
     config_epoch: AtomicU64,
     resume_lock: Mutex<()>,
     http: reqwest::Client,
+    auth_http: reqwest::Client,
     events_tx: mpsc::Sender<DaemonEvent>,
 }
 
@@ -294,10 +301,17 @@ impl DesktopState {
             sessions: Mutex::new(initial_sessions),
             handles: Mutex::new(HashMap::new()),
             term_cancels: Mutex::new(HashMap::new()),
+            pending_device_auth: Mutex::new(HashMap::new()),
+            pty: pty::PtyManager::new(),
             config_epoch: AtomicU64::new(0),
             resume_lock: Mutex::new(()),
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(10))
+                .build()
+                .unwrap_or_default(),
+            auth_http: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(12))
                 .build()
                 .unwrap_or_default(),
             events_tx,
@@ -339,6 +353,9 @@ impl DesktopState {
             .ok_or_else(|| "session not found".to_string())?;
         let canon_ws = std::fs::canonicalize(&summary.workspace)
             .map_err(|e| format!("workspace inaccessible: {e}"))?;
+        if !self.allowed_workspaces.read().await.contains(&canon_ws) {
+            return Err("workspace is not authorized; open it using the folder picker".into());
+        }
         let epoch = self.config_epoch.load(Ordering::Acquire);
         let cfg = self.config.read().await.clone();
         let handle = spawn_native_agent(NativeAgentConfig {
@@ -371,12 +388,25 @@ pub fn filter_workspace_sessions(
     let Ok(canon_ws) = std::fs::canonicalize(workspace) else {
         return Vec::new();
     };
+    let wt_root = canon_ws.join(".tokion-worktrees");
     let mut out: Vec<SessionSummary> = sessions
         .into_iter()
         .filter(|s| {
             s.agent == AgentKind::Native
                 && std::fs::canonicalize(&s.workspace)
-                    .map(|p| p == canon_ws)
+                    .map(|p| {
+                        p == canon_ws
+                            || s.worktree_slug
+                                .as_deref()
+                                .filter(|slug| {
+                                    !slug.is_empty()
+                                        && !slug.contains('/')
+                                        && !slug.contains('\\')
+                                        && *slug != "."
+                                        && *slug != ".."
+                                })
+                                .is_some_and(|slug| p == wt_root.join(slug))
+                    })
                     .unwrap_or(false)
         })
         .collect();
@@ -593,6 +623,7 @@ async fn save_config(
     next.save(&state.config_path)?;
     let public = next.to_public();
     *cfg_guard = next;
+    state.config_epoch.fetch_add(1, Ordering::Release);
     drop(cfg_guard);
     if invalidate_handles {
         let mut handles = state.handles.lock().await;
@@ -1857,6 +1888,489 @@ async fn cancel_terminal_command(
     Ok(())
 }
 
+// ── Interactive PTY (xterm.js) ───────────────────────────────────────────────
+
+#[tauri::command]
+async fn spawn_pty(
+    app: AppHandle,
+    state: State<'_, Arc<DesktopState>>,
+    workspace: String,
+    cols: u16,
+    rows: u16,
+) -> Result<String, String> {
+    let canon = state.ensure_allowed_workspace(&workspace).await?;
+    let st = Arc::clone(&*state);
+    tokio::task::spawn_blocking(move || st.pty.spawn(app, &canon, cols, rows))
+        .await
+        .map_err(|e| format!("PTY spawn task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn write_pty(
+    state: State<'_, Arc<DesktopState>>,
+    pty_id: String,
+    data_b64: String,
+) -> Result<(), String> {
+    let st = Arc::clone(&*state);
+    tokio::task::spawn_blocking(move || st.pty.write(&pty_id, &data_b64))
+        .await
+        .map_err(|e| format!("PTY write task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn resize_pty(
+    state: State<'_, Arc<DesktopState>>,
+    pty_id: String,
+    cols: u16,
+    rows: u16,
+) -> Result<(), String> {
+    let st = Arc::clone(&*state);
+    tokio::task::spawn_blocking(move || st.pty.resize(&pty_id, cols, rows))
+        .await
+        .map_err(|e| format!("PTY resize task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn kill_pty(state: State<'_, Arc<DesktopState>>, pty_id: String) -> Result<(), String> {
+    let st = Arc::clone(&*state);
+    tokio::task::spawn_blocking(move || st.pty.kill(&pty_id))
+        .await
+        .map_err(|e| format!("PTY kill task failed: {e}"))?
+}
+
+// ── 1-Click Device Auth, Live Balance & Safe External URL Opener ─────────────
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DeviceAuthStartResult {
+    pub flow_id: String,
+    pub user_code: String,
+    pub verification_url: String,
+    pub expires_in: u64,
+    pub interval_sec: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AccountBalanceInfo {
+    pub provider: ProviderPreset,
+    pub balance_rub: Option<f64>,
+    pub balance_usd: Option<f64>,
+    pub topup_url: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DeviceAuthPollResult {
+    pub status: String,
+    pub config: Option<AppConfigPublic>,
+    pub balance: Option<AccountBalanceInfo>,
+}
+
+fn provider_origin(provider: &ProviderPreset) -> Result<&'static str, String> {
+    match provider {
+        ProviderPreset::Apirf => Ok("https://apirf.ru"),
+        ProviderPreset::Tokion => Ok("https://tokion.io"),
+        _ => Err("1-click sign-in is available for APIrf and Tokion presets".into()),
+    }
+}
+
+fn provider_topup_url(provider: &ProviderPreset) -> &'static str {
+    match provider {
+        ProviderPreset::Apirf => "https://apirf.ru/kabinet",
+        ProviderPreset::Tokion => "https://tokion.io/app/",
+        _ => "https://tokion.io/app/",
+    }
+}
+
+fn validate_external_https_url(raw: &str) -> Result<String, String> {
+    let parsed = reqwest::Url::parse(raw.trim()).map_err(|e| format!("Invalid URL: {e}"))?;
+    if parsed.scheme() != "https" || parsed.host_str().is_none() {
+        return Err("Only valid https:// URLs can be opened externally".into());
+    }
+    Ok(parsed.to_string())
+}
+
+#[tauri::command]
+async fn open_external_url(url: String) -> Result<(), String> {
+    let clean = validate_external_https_url(&url)?;
+    #[cfg(target_os = "macos")]
+    let spawned = std::process::Command::new("open").arg(&clean).spawn();
+    #[cfg(target_os = "linux")]
+    let spawned = std::process::Command::new("xdg-open").arg(&clean).spawn();
+    #[cfg(target_os = "windows")]
+    let spawned = std::process::Command::new("rundll32")
+        .arg("url.dll,FileProtocolHandler")
+        .arg(&clean)
+        .spawn();
+    spawned
+        .map(|_| ())
+        .map_err(|e| format!("Failed to open browser: {e}"))
+}
+
+#[tauri::command]
+async fn start_device_auth(
+    state: State<'_, Arc<DesktopState>>,
+    provider: ProviderPreset,
+) -> Result<DeviceAuthStartResult, String> {
+    let origin = provider_origin(&provider)?;
+    let url = format!("{origin}/api/v1/code/device/start");
+    let start_epoch = state.config_epoch.load(Ordering::Acquire);
+    let resp = state
+        .auth_http
+        .post(&url)
+        .send()
+        .await
+        .map_err(|e| format!("Failed reaching {origin}: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Provider returned HTTP {}", resp.status()));
+    }
+    let val: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Invalid device auth response: {e}"))?;
+    let device_code = val
+        .get("device_code")
+        .and_then(|v| v.as_str())
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or("Missing or invalid device_code")?
+        .to_string();
+    let user_code = val
+        .get("user_code")
+        .and_then(|v| v.as_str())
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 32
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        .ok_or("Missing or invalid user_code")?
+        .to_string();
+    let verification_url = val
+        .get("verification_url")
+        .and_then(|v| v.as_str())
+        .ok_or("Missing verification_url")?
+        .to_string();
+    if verification_url.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("Verification URL contains control characters".into());
+    }
+    let origin_parsed = reqwest::Url::parse(origin).map_err(|e| format!("Invalid origin: {e}"))?;
+    let ver_parsed = reqwest::Url::parse(&verification_url)
+        .map_err(|e| format!("Invalid verification URL: {e}"))?;
+    if ver_parsed.scheme() != "https"
+        || ver_parsed.host_str() != origin_parsed.host_str()
+        || ver_parsed.path() != "/code/connect"
+    {
+        return Err("Verification URL origin or path mismatch".into());
+    }
+    let flow_id = Uuid::new_v4().to_string();
+    {
+        let mut pending = state.pending_device_auth.lock().await;
+        if pending.len() >= 16 {
+            pending.clear();
+        }
+        pending.insert(flow_id.clone(), (provider, device_code, start_epoch));
+    }
+    Ok(DeviceAuthStartResult {
+        flow_id,
+        user_code,
+        verification_url: ver_parsed.to_string(),
+        expires_in: val.get("expires_in").and_then(|v| v.as_u64()).unwrap_or(600),
+        interval_sec: val.get("interval_sec").and_then(|v| v.as_u64()).unwrap_or(3),
+    })
+}
+
+#[tauri::command]
+async fn poll_device_auth(
+    state: State<'_, Arc<DesktopState>>,
+    flow_id: String,
+) -> Result<DeviceAuthPollResult, String> {
+    let (provider, device_code, start_epoch) = state
+        .pending_device_auth
+        .lock()
+        .await
+        .get(&flow_id)
+        .cloned()
+        .ok_or_else(|| "Sign-in flow not found or expired".to_string())?;
+    let origin = provider_origin(&provider)?;
+    let url = format!("{origin}/api/v1/code/device/poll");
+    let resp = state
+        .auth_http
+        .post(&url)
+        .json(&serde_json::json!({ "device_code": device_code }))
+        .send()
+        .await
+        .map_err(|e| format!("Polling {origin} failed: {e}"))?;
+    if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return Ok(DeviceAuthPollResult {
+            status: "slow_down".into(),
+            config: None,
+            balance: None,
+        });
+    }
+    if !resp.status().is_success() {
+        let code = resp.status();
+        if matches!(
+            code,
+            reqwest::StatusCode::BAD_REQUEST
+                | reqwest::StatusCode::NOT_FOUND
+                | reqwest::StatusCode::GONE
+        ) {
+            state.pending_device_auth.lock().await.remove(&flow_id);
+        }
+        return Err(format!("Provider returned HTTP {code}"));
+    }
+    let val: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Invalid poll response: {e}"))?;
+    let status = val
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("pending")
+        .to_string();
+    if status != "approved" {
+        if matches!(status.as_str(), "expired" | "denied" | "consumed") {
+            state.pending_device_auth.lock().await.remove(&flow_id);
+        }
+        return Ok(DeviceAuthPollResult {
+            status,
+            config: None,
+            balance: None,
+        });
+    }
+    let api_key = val
+        .get("api_key")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("Approved response missing api_key")?
+        .to_string();
+
+    // Persist API key atomically inside Rust config (never send raw key to JS!).
+    let mut cfg_guard = state.config.write().await;
+    if state.config_epoch.load(Ordering::Acquire) != start_epoch {
+        state.pending_device_auth.lock().await.remove(&flow_id);
+        return Err("Configuration changed during sign-in; please retry".into());
+    }
+    let mut next = DesktopConfig::load_or_create(&state.config_path)?;
+    next.provider = provider.clone();
+    next.api_key = api_key;
+    next.save(&state.config_path)?;
+    let public = next.to_public();
+    *cfg_guard = next;
+    state.config_epoch.fetch_add(1, Ordering::Release);
+    drop(cfg_guard);
+    state.pending_device_auth.lock().await.remove(&flow_id);
+    let mut handles = state.handles.lock().await;
+    for (_, h) in handles.drain() {
+        let _ = h.try_send(NativeAgentControl::Cancel);
+    }
+
+    let balance = Some(AccountBalanceInfo {
+        provider: provider.clone(),
+        balance_rub: val.get("balance_rub").and_then(|v| v.as_f64()),
+        balance_usd: val.get("balance_usd").and_then(|v| v.as_f64()),
+        topup_url: provider_topup_url(&provider).to_string(),
+    });
+    Ok(DeviceAuthPollResult {
+        status: "approved".into(),
+        config: Some(public),
+        balance,
+    })
+}
+
+#[tauri::command]
+async fn get_account_balance(
+    state: State<'_, Arc<DesktopState>>,
+) -> Result<Option<AccountBalanceInfo>, String> {
+    let (provider, api_key) = {
+        let cfg = state.config.read().await;
+        (cfg.provider.clone(), cfg.api_key.trim().to_string())
+    };
+    if api_key.is_empty() {
+        return Ok(None);
+    }
+    let Ok(origin) = provider_origin(&provider) else {
+        return Ok(None);
+    };
+    let url = format!("{origin}/api/v1/account");
+    let resp = state
+        .auth_http
+        .get(&url)
+        .bearer_auth(&api_key)
+        .send()
+        .await
+        .map_err(|e| format!("Balance check failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Ok(None);
+    }
+    let val: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Invalid account JSON: {e}"))?;
+    let u = val.get("user").unwrap_or(&val);
+    Ok(Some(AccountBalanceInfo {
+        provider: provider.clone(),
+        balance_rub: u.get("balance_rub").and_then(|v| v.as_f64()),
+        balance_usd: u.get("balance_usd").and_then(|v| v.as_f64()),
+        topup_url: provider_topup_url(&provider).to_string(),
+    }))
+}
+
+// ── Parallel Git Worktrees ───────────────────────────────────────────────────
+
+#[tauri::command]
+async fn list_worktrees(
+    state: State<'_, Arc<DesktopState>>,
+    workspace: String,
+) -> Result<Vec<WorktreeInfo>, String> {
+    let canon = state.ensure_allowed_workspace(&workspace).await?;
+    let allowed: Vec<PathBuf> = state.allowed_workspaces.read().await.iter().cloned().collect();
+    wt_list(&canon, &allowed).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn create_worktree_session(
+    state: State<'_, Arc<DesktopState>>,
+    workspace: String,
+    slug: String,
+    base_ref: Option<String>,
+    mode: AgentMode,
+    model: Option<String>,
+) -> Result<SessionSummary, String> {
+    let canon = state.ensure_allowed_workspace(&workspace).await?;
+    let allowed: Vec<PathBuf> = state.allowed_workspaces.read().await.iter().cloned().collect();
+    let wt = wt_create(&canon, &allowed, slug.trim(), base_ref.as_deref())
+        .await
+        .map_err(|e| e.to_string())?;
+    let wt_canon = state.allow_workspace(Path::new(&wt.path)).await?;
+
+    let epoch = state.config_epoch.load(Ordering::Acquire);
+    let cfg = state.config.read().await.clone();
+    let eff_model = model
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| cfg.default_model.clone());
+    let now = Utc::now();
+    let summary = SessionSummary {
+        id: Uuid::new_v4().to_string(),
+        title: format!("wt: {}", wt.slug),
+        agent: AgentKind::Native,
+        mode,
+        model: Some(eff_model.clone()),
+        workspace: wt_canon.to_string_lossy().to_string(),
+        worktree_slug: Some(wt.slug.clone()),
+        status: SessionStatus::Idle,
+        created_at: now,
+        updated_at: now,
+        input_tokens: 0,
+        output_tokens: 0,
+        cached_tokens: 0,
+        estimated_cost_usd: 0.0,
+    };
+    state.store.upsert_session(&summary)?;
+    let handle = spawn_native_agent(NativeAgentConfig {
+        session_id: summary.id.clone(),
+        workspace: wt_canon,
+        provider: cfg.provider_config(Some(&eff_model)),
+        mode,
+        approval_policy: cfg.approval_policy,
+        approvals: state.approvals.clone(),
+        store: Arc::clone(&state.store),
+        mcp_servers: cfg.mcp_servers,
+        lsp_enabled: cfg.lsp_enabled,
+        initial_prompt: None,
+        events_tx: state.events_tx.clone(),
+    })?;
+    state
+        .sessions
+        .lock()
+        .await
+        .insert(summary.id.clone(), summary.clone());
+    let mut handles = state.handles.lock().await;
+    if state.config_epoch.load(Ordering::Acquire) == epoch {
+        handles.insert(summary.id.clone(), handle);
+    } else {
+        let _ = handle.try_send(NativeAgentControl::Cancel);
+    }
+    Ok(summary)
+}
+
+#[tauri::command]
+async fn remove_worktree(
+    state: State<'_, Arc<DesktopState>>,
+    workspace: String,
+    slug: String,
+    force: bool,
+) -> Result<(), String> {
+    let clean_slug = slug.trim();
+    tokion_code_core::worktree::validate_slug(clean_slug).map_err(|e| e.to_string())?;
+    let canon = state.ensure_allowed_workspace(&workspace).await?;
+    let allowed: Vec<PathBuf> = state.allowed_workspaces.read().await.iter().cloned().collect();
+    let wt_root = std::fs::canonicalize(canon.join(".tokion-worktrees"))
+        .map_err(|_| "worktree directory not found".to_string())?;
+    if !wt_root.starts_with(&canon) {
+        return Err("worktree root escapes workspace".into());
+    }
+    let target_raw = wt_root.join(clean_slug);
+    let meta = std::fs::symlink_metadata(&target_raw)
+        .map_err(|_| "worktree not found".to_string())?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err("worktree path is not a regular directory".into());
+    }
+    let canon_wt = std::fs::canonicalize(&target_raw)
+        .map_err(|_| "worktree path inaccessible".to_string())?;
+    if canon_wt != target_raw || canon_wt.parent() != Some(wt_root.as_path()) || !canon_wt.starts_with(&wt_root) {
+        return Err("worktree path escapes workspace".into());
+    }
+    // Check dirty guard BEFORE canceling active agent handles.
+    if !force {
+        let out = tokio::time::timeout(
+            GIT_META_TIMEOUT,
+            tokio::process::Command::new("git")
+                .arg("-C")
+                .arg(&canon_wt)
+                .args(["status", "--porcelain"])
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .map_err(|_| "git status timed out".to_string())?
+        .map_err(|e| format!("git status failed: {e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(format!("git status failed: {stderr}"));
+        }
+        if !String::from_utf8_lossy(&out.stdout).trim().is_empty() {
+            return Err("worktree has uncommitted changes; pass force=true to discard".into());
+        }
+    }
+    // Cancel only active sessions bound to this exact worktree path.
+    let target_sids: Vec<String> = state
+        .sessions
+        .lock()
+        .await
+        .values()
+        .filter(|s| {
+            s.worktree_slug.as_deref() == Some(clean_slug)
+                && std::fs::canonicalize(&s.workspace)
+                    .map(|p| p == canon_wt)
+                    .unwrap_or(false)
+        })
+        .map(|s| s.id.clone())
+        .collect();
+    {
+        let mut handles = state.handles.lock().await;
+        for sid in &target_sids {
+            if let Some(h) = handles.remove(sid) {
+                let _ = h.try_send(NativeAgentControl::Cancel);
+            }
+        }
+    }
+    wt_remove(&canon, &allowed, clean_slug, force)
+        .await
+        .map_err(|e| e.to_string())?;
+    state.allowed_workspaces.write().await.remove(&canon_wt);
+    Ok(())
+}
+
 #[tauri::command]
 async fn cancel_session(
     state: State<'_, Arc<DesktopState>>,
@@ -2146,13 +2660,31 @@ pub fn run() {
             delete_customization,
             run_terminal_command,
             cancel_terminal_command,
+            spawn_pty,
+            write_pty,
+            resize_pty,
+            kill_pty,
+            start_device_auth,
+            poll_device_auth,
+            get_account_balance,
+            open_external_url,
+            list_worktrees,
+            create_worktree_session,
+            remove_worktree,
             get_workspace_context,
             get_workspace_diff,
             check_release_update,
             resolve_approval,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Tokion Code desktop app");
+        .build(tauri::generate_context!())
+        .expect("error while building Tokion Code desktop app")
+        .run(|app, ev| {
+            if matches!(ev, tauri::RunEvent::Exit) {
+                if let Some(s) = app.try_state::<Arc<DesktopState>>() {
+                    s.pty.kill_all();
+                }
+            }
+        });
 }
 
 #[cfg(test)]
@@ -2188,6 +2720,39 @@ mod tests {
         let filtered = filter_workspace_sessions(list, ws1.path());
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].id, "native-ws1");
+    }
+
+    #[test]
+    fn filters_worktree_sessions_by_exact_path() {
+        let ws = tempfile::tempdir().unwrap();
+        let wt_dir = ws.path().join(".tokion-worktrees/feat-1");
+        let nested_dir = wt_dir.join("sub");
+        std::fs::create_dir_all(&nested_dir).unwrap();
+        let now = Utc::now();
+        let make = |id: &str, path: &Path, slug: Option<&str>| SessionSummary {
+            id: id.into(),
+            title: id.into(),
+            agent: AgentKind::Native,
+            mode: AgentMode::Build,
+            model: None,
+            workspace: path.to_string_lossy().into(),
+            worktree_slug: slug.map(str::to_string),
+            status: SessionStatus::Idle,
+            created_at: now,
+            updated_at: now,
+            input_tokens: 0,
+            output_tokens: 0,
+            cached_tokens: 0,
+            estimated_cost_usd: 0.0,
+        };
+        let list = vec![
+            make("exact-wt", &wt_dir, Some("feat-1")),
+            make("nested-spoof", &nested_dir, Some("feat-1")),
+            make("traversal-spoof", &wt_dir, Some("../evil")),
+        ];
+        let filtered = filter_workspace_sessions(list, ws.path());
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, "exact-wt");
     }
 
     #[test]
@@ -2276,5 +2841,17 @@ mod tests {
             joined.push_str(&dec.finish());
             assert_eq!(joined, "Привет");
         }
+    }
+
+    #[test]
+    fn device_auth_helpers_reject_unsafe_urls_and_presets() {
+        assert_eq!(provider_origin(&ProviderPreset::Apirf).unwrap(), "https://apirf.ru");
+        assert_eq!(provider_origin(&ProviderPreset::Tokion).unwrap(), "https://tokion.io");
+        assert!(provider_origin(&ProviderPreset::Ollama).is_err());
+        assert!(provider_origin(&ProviderPreset::Custom).is_err());
+        assert!(validate_external_https_url("https://apirf.ru/code/connect?code=AB12-CD34").is_ok());
+        assert!(validate_external_https_url("http://apirf.ru/").is_err());
+        assert!(validate_external_https_url("javascript:alert(1)").is_err());
+        assert!(validate_external_https_url("file:///etc/passwd").is_err());
     }
 }

@@ -1,7 +1,14 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { Play, Square, TerminalSquare, Trash2 } from "lucide-react";
 import { t } from "../lib/i18n";
-import type { TerminalChunkEvent, TerminalRunResult, UiLanguage } from "../types";
+import type {
+  PtyOutputEvent,
+  TerminalChunkEvent,
+  TerminalRunResult,
+  UiLanguage,
+  UiTheme,
+} from "../types";
+import { PtyTerminal } from "./PtyTerminal";
 
 const MAX_BLOCK_OUTPUT_BYTES = 256 * 1024;
 // eslint-disable-next-line no-control-regex
@@ -34,11 +41,18 @@ const EMPTY_WS_TERM: WorkspaceTermState = {
 
 interface TerminalPaneProps {
   lang: UiLanguage;
+  theme?: UiTheme;
   workspace: string;
   hidden?: boolean;
+  supportsPty?: boolean;
   onRunCommand: (workspace: string, command: string, runId: string) => Promise<TerminalRunResult>;
   onCancelCommand: (runId: string) => Promise<void>;
   onSubscribe: (cb: (ev: TerminalChunkEvent) => void) => Promise<() => void>;
+  onSpawnPty?: (workspace: string, cols: number, rows: number) => Promise<string>;
+  onWritePty?: (ptyId: string, dataB64: string) => Promise<void>;
+  onResizePty?: (ptyId: string, cols: number, rows: number) => Promise<void>;
+  onKillPty?: (ptyId: string) => Promise<void>;
+  onSubscribePty?: (cb: (ev: PtyOutputEvent) => void) => Promise<() => void>;
 }
 
 function makeRunId(): string {
@@ -50,13 +64,30 @@ function makeRunId(): string {
 
 export function TerminalPane({
   lang,
+  theme = "obsidian",
   workspace,
   hidden = false,
+  supportsPty = false,
   onRunCommand,
   onCancelCommand,
   onSubscribe,
+  onSpawnPty,
+  onWritePty,
+  onResizePty,
+  onKillPty,
+  onSubscribePty,
 }: TerminalPaneProps) {
+  const canPty = Boolean(supportsPty && onSpawnPty && onWritePty && onResizePty && onKillPty && onSubscribePty);
+  const [termMode, setTermMode] = useState<"pty" | "cmd">(canPty ? "pty" : "cmd");
+  const [ptyMounted, setPtyMounted] = useState(false);
   const [byWs, setByWs] = useState<Record<string, WorkspaceTermState>>({});
+
+  // Lazy-start interactive PTY only when Terminal is first opened; keep mounted across tab/mode switches.
+  useEffect(() => {
+    if (canPty && !hidden && termMode === "pty" && workspace && !ptyMounted) {
+      setPtyMounted(true);
+    }
+  }, [canPty, hidden, termMode, workspace, ptyMounted]);
   const [histIdx, setHistIdx] = useState(-1);
   const [subReady, setSubReady] = useState(false);
   const [termErr, setTermErr] = useState("");
@@ -223,35 +254,80 @@ export function TerminalPane({
     }
   };
 
-  if (hidden) return null;
-
   return (
-    <div className="term-wrap">
+    <div className="term-wrap" style={hidden ? { display: "none" } : undefined}>
       <div className="viewer-header">
         <div className="viewer-path">
           <TerminalSquare size={14} />
           <strong>{t(lang, "terminal")}</strong>
-          <div className="term-presets">
-            {["git status", "git log -5 --oneline", "ls -la"].map((p) => (
+          {canPty && (
+            <div className="seg-tabs" style={{ marginLeft: 8 }}>
               <button
-                key={p}
                 type="button"
-                className="slash-chip"
-                disabled={!workspace || Boolean(activeRunId) || !subReady}
-                onClick={() => void execute(p)}
+                className={`seg-tab ${termMode === "pty" ? "active" : ""}`}
+                onClick={() => setTermMode("pty")}
               >
-                {p}
+                {t(lang, "term_mode_pty")}
               </button>
-            ))}
-          </div>
+              <button
+                type="button"
+                className={`seg-tab ${termMode === "cmd" ? "active" : ""}`}
+                onClick={() => setTermMode("cmd")}
+              >
+                {t(lang, "term_mode_cmd")}
+              </button>
+            </div>
+          )}
+          {termMode === "cmd" && (
+            <div className="term-presets">
+              {["git status", "git log -5 --oneline", "ls -la"].map((p) => (
+                <button
+                  key={p}
+                  type="button"
+                  className="slash-chip"
+                  disabled={!workspace || Boolean(activeRunId) || !subReady}
+                  onClick={() => void execute(p)}
+                >
+                  {p}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
-        <button type="button" className="btn-ghost" onClick={handleClear}>
-          <Trash2 size={13} />
-          {t(lang, "term_clear")}
-        </button>
+        {termMode === "cmd" && (
+          <button type="button" className="btn-ghost" onClick={handleClear}>
+            <Trash2 size={13} />
+            {t(lang, "term_clear")}
+          </button>
+        )}
       </div>
 
-      {termErr && <div className="banner-err" style={{ margin: "8px 12px 0" }}>{termErr}</div>}
+      {canPty && (
+        workspace ? (
+          ptyMounted ? (
+            <PtyTerminal
+              lang={lang}
+              workspace={workspace}
+              theme={theme}
+              hidden={hidden || termMode !== "pty"}
+              onSpawn={onSpawnPty!}
+              onWrite={onWritePty!}
+              onResize={onResizePty!}
+              onKill={onKillPty!}
+              onSubscribe={onSubscribePty!}
+            />
+          ) : null
+        ) : termMode === "pty" ? (
+          <div className="empty-center">
+            <TerminalSquare size={26} />
+            <p>{t(lang, "workspace_missing")}</p>
+          </div>
+        ) : null
+      )}
+
+      {termMode === "cmd" && (
+        <>
+          {termErr && <div className="banner-err" style={{ margin: "8px 12px 0" }}>{termErr}</div>}
 
       <div className="term-scroll" ref={scrollRef} onScroll={onScroll}>
         {blocks.length === 0 ? (
@@ -333,6 +409,8 @@ export function TerminalPane({
           </button>
         )}
       </div>
+        </>
+      )}
     </div>
   );
 }

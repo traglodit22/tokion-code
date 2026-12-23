@@ -10,6 +10,7 @@ pub mod memory;
 pub mod provider;
 pub mod storage;
 pub mod tools;
+pub mod worktree;
 
 pub use approval::{
     classify_command_risk, should_prompt, ApprovalBroker, DEFAULT_APPROVAL_TIMEOUT,

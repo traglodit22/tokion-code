@@ -2303,3 +2303,142 @@ select {
   .rules-layout { grid-template-columns: 1fr; }
   .rules-list { border-right: 0; border-bottom: 1px solid var(--border); padding-bottom: 10px; max-height: 160px; }
 }
+
+/* v0.5.0: Live balance pill, Worktrees, 1-click Device Auth, MCP Catalog, Interactive PTY */
+.pill-balance {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-color: var(--accent-soft, rgba(245, 158, 11, 0.35));
+}
+.balance-mini-btn {
+  display: inline-flex;
+  align-items: center;
+  background: transparent;
+  border: 0;
+  color: inherit;
+  cursor: pointer;
+  padding: 0 2px;
+  opacity: 0.75;
+}
+.balance-mini-btn:hover { opacity: 1; }
+.balance-topup-btn {
+  background: var(--accent);
+  color: var(--accent-text);
+  border: 0;
+  border-radius: 5px;
+  padding: 1px 6px;
+  font-size: 10px;
+  font-weight: 700;
+  cursor: pointer;
+  margin-left: 2px;
+}
+
+.sidebar-new-row {
+  display: flex;
+  gap: 6px;
+  align-items: stretch;
+}
+.wt-toggle-btn {
+  padding: 0 9px;
+  flex-shrink: 0;
+}
+.wt-form {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.wt-form-row {
+  display: flex;
+  gap: 5px;
+}
+.wt-form-row .search-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.device-auth-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-hi);
+  border-radius: 9px;
+  background: var(--bg-elev);
+}
+.device-auth-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.device-auth-wait {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+.device-code-pill {
+  font-family: var(--mono);
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  padding: 3px 9px;
+  border-radius: 6px;
+  background: var(--bg-input);
+  border: 1px solid var(--accent);
+}
+
+.mcp-catalog-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(195px, 1fr));
+  gap: 8px;
+  margin-top: 8px;
+}
+.mcp-cat-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-card);
+}
+.mcp-cat-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12px;
+}
+.mcp-cat-foot {
+  display: flex;
+  gap: 5px;
+  margin-top: auto;
+}
+
+.pty-container {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.pty-host {
+  flex: 1;
+  min-height: 0;
+  padding: 6px 8px;
+  overflow: hidden;
+}
+.pty-host .xterm {
+  height: 100%;
+}
+.pty-restart-bar {
+  position: absolute;
+  top: 10px;
+  right: 12px;
+  z-index: 5;
+}

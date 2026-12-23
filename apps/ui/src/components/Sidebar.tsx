@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { FolderOpen, Pencil, Plus, Search, Trash2 } from "lucide-react";
+import { FolderOpen, GitBranch, Pencil, Plus, Search, Trash2 } from "lucide-react";
 import { t } from "../lib/i18n";
 import type { SessionSummary, SidebarTab, UiLanguage, WorkspaceEntry } from "../types";
 import { FileExplorer } from "./FileExplorer";
@@ -19,6 +19,8 @@ interface SidebarProps {
   onSelectWorkspace: (ws: string) => void;
   onPickWorkspace: () => void;
   onNewSession: () => void;
+  onCreateWorktree?: (slug: string) => Promise<void>;
+  onRemoveWorktree?: (slug: string, force: boolean) => Promise<void>;
   onSelectSession: (s: SessionSummary) => void;
   onRenameSession: (id: string, title: string) => void;
   onDeleteSession: (id: string) => void;
@@ -46,6 +48,8 @@ export function Sidebar({
   onSelectWorkspace,
   onPickWorkspace,
   onNewSession,
+  onCreateWorktree,
+  onRemoveWorktree,
   onSelectSession,
   onRenameSession,
   onDeleteSession,
@@ -56,6 +60,10 @@ export function Sidebar({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editTitle, setEditTitle] = useState("");
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [showWtForm, setShowWtForm] = useState(false);
+  const [wtSlug, setWtSlug] = useState("");
+  const [wtErr, setWtErr] = useState("");
+  const [wtBusy, setWtBusy] = useState(false);
 
   const wsOptions: DropdownOption[] = useMemo(() => {
     const items: DropdownOption[] = recentWorkspaces.map((ws) => ({
@@ -125,15 +133,78 @@ export function Sidebar({
 
       {tab === "sessions" ? (
         <div className="sidebar-body">
-          <button
-            type="button"
-            className="btn btn-full"
-            onClick={onNewSession}
-            disabled={!workspace}
-          >
-            <Plus size={14} />
-            {t(lang, "new_conversation")}
-          </button>
+          <div className="sidebar-new-row">
+            <button
+              type="button"
+              className="btn btn-full"
+              onClick={onNewSession}
+              disabled={!workspace}
+            >
+              <Plus size={14} />
+              {t(lang, "new_conversation")}
+            </button>
+            {onCreateWorktree && (
+              <button
+                type="button"
+                className="btn-ghost wt-toggle-btn"
+                disabled={!workspace}
+                title={t(lang, "worktree_new")}
+                onClick={() => {
+                  setWtErr("");
+                  setShowWtForm((x) => !x);
+                }}
+              >
+                <GitBranch size={13} />
+              </button>
+            )}
+          </div>
+
+          {showWtForm && onCreateWorktree && (
+            <div className="wt-form">
+              <div className="wt-form-row">
+                <input
+                  className="search-input mono"
+                  style={{ paddingLeft: 8 }}
+                  value={wtSlug}
+                  onChange={(e) => setWtSlug(e.target.value)}
+                  placeholder={t(lang, "worktree_placeholder")}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && wtSlug.trim() && !wtBusy) {
+                      e.preventDefault();
+                      setWtBusy(true);
+                      setWtErr("");
+                      void onCreateWorktree(wtSlug.trim())
+                        .then(() => {
+                          setWtSlug("");
+                          setShowWtForm(false);
+                        })
+                        .catch((err) => setWtErr(err instanceof Error ? err.message : String(err)))
+                        .finally(() => setWtBusy(false));
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={!wtSlug.trim() || wtBusy}
+                  onClick={() => {
+                    setWtBusy(true);
+                    setWtErr("");
+                    void onCreateWorktree(wtSlug.trim())
+                      .then(() => {
+                        setWtSlug("");
+                        setShowWtForm(false);
+                      })
+                      .catch((err) => setWtErr(err instanceof Error ? err.message : String(err)))
+                      .finally(() => setWtBusy(false));
+                  }}
+                >
+                  {t(lang, "worktree_create")}
+                </button>
+              </div>
+              {wtErr && <div className="txt-err" style={{ fontSize: 11 }}>{wtErr}</div>}
+            </div>
+          )}
 
           <div className="search-field">
             <Search size={13} className="dd-search-icon" />
@@ -238,6 +309,37 @@ export function Sidebar({
                         <span>{s.mode}</span>
                         <span>·</span>
                         <span>{s.status.replace("_", " ")}</span>
+                        {s.worktree_slug && (
+                          <>
+                            <span className="dd-badge">wt:{s.worktree_slug}</span>
+                            {onRemoveWorktree && (
+                              <button
+                                type="button"
+                                className="tiny-confirm-btn danger"
+                                title={t(lang, "worktree_remove")}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  const slug = s.worktree_slug!;
+                                  void onRemoveWorktree(slug, false).catch((err) => {
+                                    const msg = err instanceof Error ? err.message : String(err);
+                                    if (/uncommitted|dirty/i.test(msg)) {
+                                      const promptText = `${slug}: ${t(lang, "worktree_confirm_force")}`;
+                                      if (window.confirm(promptText)) {
+                                        void onRemoveWorktree(slug, true).catch((err2) => {
+                                          window.alert(err2 instanceof Error ? err2.message : String(err2));
+                                        });
+                                      }
+                                    } else {
+                                      window.alert(msg);
+                                    }
+                                  });
+                                }}
+                              >
+                                ×wt
+                              </button>
+                            )}
+                          </>
+                        )}
                       </span>
                     </>
                   )}

@@ -164,6 +164,40 @@ export interface TerminalRunResult {
   truncated: boolean;
 }
 
+export interface PtyOutputEvent {
+  pty_id: string;
+  data_b64: string;
+  exited: boolean;
+}
+
+export interface DeviceAuthStartResult {
+  flow_id: string;
+  user_code: string;
+  verification_url: string;
+  expires_in: number;
+  interval_sec: number;
+}
+
+export interface AccountBalanceInfo {
+  provider: ProviderPreset;
+  balance_rub: number | null;
+  balance_usd: number | null;
+  topup_url: string;
+}
+
+export interface DeviceAuthPollResult {
+  status: "pending" | "approved" | "expired" | string;
+  config: AppConfigPublic | null;
+  balance: AccountBalanceInfo | null;
+}
+
+export interface WorktreeInfo {
+  slug: string;
+  path: string;
+  branch: string;
+  head: string;
+}
+
 export interface AppConfigPublic {
   provider: ProviderPreset;
   has_api_key: boolean;

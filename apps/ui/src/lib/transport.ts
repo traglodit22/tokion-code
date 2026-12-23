@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check as checkUpdater } from "@tauri-apps/plugin-updater";
 import type {
+  AccountBalanceInfo,
   AgentMode,
   AppConfigPublic,
   ApprovalDecision,
@@ -10,10 +11,14 @@ import type {
   ConnectionTestResult,
   CustomizationsBundle,
   DaemonEvent,
+  DeviceAuthPollResult,
+  DeviceAuthStartResult,
   DiffResult,
   ImageAttachment,
   MemoryBundle,
   ModelInfo,
+  ProviderPreset,
+  PtyOutputEvent,
   SaveConfigInput,
   SessionMessage,
   SessionSummary,
@@ -30,6 +35,7 @@ import type {
   WorkspaceContextInfo,
   WorkspaceEntry,
   WorkspaceFileContent,
+  WorktreeInfo,
 } from "../types";
 
 export interface TokionTransport {
@@ -67,6 +73,18 @@ export interface TokionTransport {
   runTerminalCommand(workspace: string, command: string, runId?: string): Promise<TerminalRunResult>;
   cancelTerminalCommand(runId: string): Promise<void>;
   subscribeTerminal(cb: (ev: TerminalChunkEvent) => void): Promise<() => void>;
+  spawnPty(workspace: string, cols: number, rows: number): Promise<string>;
+  writePty(ptyId: string, dataB64: string): Promise<void>;
+  resizePty(ptyId: string, cols: number, rows: number): Promise<void>;
+  killPty(ptyId: string): Promise<void>;
+  subscribePty(cb: (ev: PtyOutputEvent) => void): Promise<() => void>;
+  startDeviceAuth(provider: ProviderPreset): Promise<DeviceAuthStartResult>;
+  pollDeviceAuth(flowId: string): Promise<DeviceAuthPollResult>;
+  getAccountBalance(): Promise<AccountBalanceInfo | null>;
+  openExternalUrl(url: string): Promise<void>;
+  listWorktrees(workspace: string): Promise<WorktreeInfo[]>;
+  createWorktreeSession(workspace: string, slug: string, baseRef: string | null, mode: AgentMode, model?: string): Promise<SessionSummary>;
+  removeWorktree(workspace: string, slug: string, force: boolean): Promise<void>;
   getWorkspaceContext(workspace: string): Promise<WorkspaceContextInfo>;
   getDiff(workspace: string): Promise<DiffResult>;
   checkReleaseUpdate(): Promise<UpdateCheckResult>;
@@ -211,6 +229,57 @@ class TauriTransport implements TokionTransport {
       cb(event.payload);
     });
     return unlisten;
+  }
+  spawnPty(workspace: string, cols: number, rows: number): Promise<string> {
+    return invoke("spawn_pty", { workspace, cols, rows });
+  }
+  writePty(ptyId: string, dataB64: string): Promise<void> {
+    return invoke("write_pty", { ptyId, dataB64 });
+  }
+  resizePty(ptyId: string, cols: number, rows: number): Promise<void> {
+    return invoke("resize_pty", { ptyId, cols, rows });
+  }
+  killPty(ptyId: string): Promise<void> {
+    return invoke("kill_pty", { ptyId });
+  }
+  async subscribePty(cb: (ev: PtyOutputEvent) => void): Promise<() => void> {
+    const unlisten = await listen<PtyOutputEvent>("tokion://pty", (event) => {
+      cb(event.payload);
+    });
+    return unlisten;
+  }
+  startDeviceAuth(provider: ProviderPreset): Promise<DeviceAuthStartResult> {
+    return invoke("start_device_auth", { provider });
+  }
+  pollDeviceAuth(flowId: string): Promise<DeviceAuthPollResult> {
+    return invoke("poll_device_auth", { flowId });
+  }
+  getAccountBalance(): Promise<AccountBalanceInfo | null> {
+    return invoke("get_account_balance");
+  }
+  openExternalUrl(url: string): Promise<void> {
+    return invoke("open_external_url", { url });
+  }
+  listWorktrees(workspace: string): Promise<WorktreeInfo[]> {
+    return invoke("list_worktrees", { workspace });
+  }
+  createWorktreeSession(
+    workspace: string,
+    slug: string,
+    baseRef: string | null,
+    mode: AgentMode,
+    model?: string
+  ): Promise<SessionSummary> {
+    return invoke("create_worktree_session", {
+      workspace,
+      slug,
+      baseRef,
+      mode,
+      model: model ?? null,
+    });
+  }
+  removeWorktree(workspace: string, slug: string, force: boolean): Promise<void> {
+    return invoke("remove_worktree", { workspace, slug, force });
   }
   getWorkspaceContext(workspace: string): Promise<WorkspaceContextInfo> {
     return invoke("get_workspace_context", { workspace });
@@ -491,6 +560,38 @@ class WebDaemonTransport implements TokionTransport {
   async cancelTerminalCommand(): Promise<void> {}
   async subscribeTerminal(): Promise<() => void> {
     return () => {};
+  }
+  async spawnPty(): Promise<string> {
+    throw new Error("Interactive PTY terminal is available in Desktop mode.");
+  }
+  async writePty(): Promise<void> {}
+  async resizePty(): Promise<void> {}
+  async killPty(): Promise<void> {}
+  async subscribePty(): Promise<() => void> {
+    return () => {};
+  }
+  async startDeviceAuth(): Promise<DeviceAuthStartResult> {
+    throw new Error("1-click browser sign-in is available in Desktop mode.");
+  }
+  async pollDeviceAuth(): Promise<DeviceAuthPollResult> {
+    return { status: "expired", config: null, balance: null };
+  }
+  async getAccountBalance(): Promise<AccountBalanceInfo | null> {
+    return null;
+  }
+  async openExternalUrl(url: string): Promise<void> {
+    if (typeof window !== "undefined" && url.startsWith("https://")) {
+      window.open(url, "_blank", "noopener,noreferrer");
+    }
+  }
+  async listWorktrees(): Promise<WorktreeInfo[]> {
+    return [];
+  }
+  async createWorktreeSession(): Promise<SessionSummary> {
+    throw new Error("Git worktree sessions are available in Desktop mode.");
+  }
+  async removeWorktree(): Promise<void> {
+    throw new Error("Git worktree sessions are available in Desktop mode.");
   }
 
   async getWorkspaceContext(): Promise<WorkspaceContextInfo> {

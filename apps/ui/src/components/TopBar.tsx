@@ -7,11 +7,13 @@ import {
   Menu,
   MessageSquare,
   PanelRight,
+  RefreshCw,
   TerminalSquare,
+  Wallet,
   X,
 } from "lucide-react";
 import { t } from "../lib/i18n";
-import type { AgentMode, CenterView, ModelInfo, UiLanguage } from "../types";
+import type { AccountBalanceInfo, AgentMode, CenterView, ModelInfo, UiLanguage } from "../types";
 import { Dropdown, type DropdownOption } from "./ui/Dropdown";
 
 interface TopBarProps {
@@ -27,6 +29,9 @@ interface TopBarProps {
   outputTokens: number;
   inspectorOpen: boolean;
   updateVersion: string | null;
+  balance?: AccountBalanceInfo | null;
+  onRefreshBalance?: () => void;
+  onOpenTopUp?: (url: string) => void;
   onToggleSidebar: () => void;
   onToggleInspector: () => void;
   onChangeMode: (m: AgentMode) => void;
@@ -54,6 +59,9 @@ export function TopBar({
   outputTokens,
   inspectorOpen,
   updateVersion,
+  balance,
+  onRefreshBalance,
+  onOpenTopUp,
   onToggleSidebar,
   onToggleInspector,
   onChangeMode,
@@ -188,6 +196,38 @@ export function TopBar({
             <Download size={11} />
             v{updateVersion}
           </button>
+        )}
+
+        {balance && (
+          <div className="pill pill-balance" title={t(lang, "refresh_balance")}>
+            <Wallet size={11} />
+            <span>
+              {balance.provider === "apirf" && balance.balance_rub !== null
+                ? `${balance.balance_rub.toFixed(2)} ₽`
+                : balance.balance_usd !== null
+                ? `$${balance.balance_usd.toFixed(2)}`
+                : "—"}
+            </span>
+            {onRefreshBalance && (
+              <button
+                type="button"
+                className="balance-mini-btn"
+                aria-label={t(lang, "refresh_balance")}
+                onClick={onRefreshBalance}
+              >
+                <RefreshCw size={10} />
+              </button>
+            )}
+            {onOpenTopUp && (
+              <button
+                type="button"
+                className="balance-topup-btn"
+                onClick={() => onOpenTopUp(balance.topup_url)}
+              >
+                {t(lang, "top_up")}
+              </button>
+            )}
+          </div>
         )}
 
         <span className="pill pill-tok">

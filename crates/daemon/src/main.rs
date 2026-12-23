@@ -64,12 +64,14 @@ enum Commands {
         #[arg(long)]
         policy: Option<String>,
     },
-    /// Configure API provider (apirf | tokion | custom BYOK) and validate key
+    /// Configure API provider (apirf | tokion | custom BYOK) and validate key (or use --web for 1-click browser login)
     Login {
         #[arg(long, value_enum, default_value = "apirf")]
         provider: ProviderArg,
         #[arg(long, env = "TOKION_API_KEY")]
-        api_key: String,
+        api_key: Option<String>,
+        #[arg(long)]
+        web: bool,
         #[arg(long)]
         model: Option<String>,
         #[arg(long)]
@@ -264,21 +266,116 @@ async fn run(cmd: Commands, cfg_path: PathBuf) -> Result<(), String> {
         Commands::Login {
             provider,
             api_key,
+            web,
             model,
             openai_base_url,
             anthropic_base_url,
         } => {
             let mut cfg = DaemonConfig::load_or_create(&cfg_path).map_err(|e| e.to_string())?;
-            let key = api_key.trim().to_string();
-            if key.is_empty() {
-                return Err("api_key cannot be empty".into());
-            }
             let preset = match provider {
                 ProviderArg::Apirf => ProviderPreset::Apirf,
                 ProviderArg::Tokion => ProviderPreset::Tokion,
                 ProviderArg::Custom => ProviderPreset::Custom,
             };
-            if preset != ProviderPreset::Custom {
+            let key = if web {
+                if preset == ProviderPreset::Custom {
+                    return Err("--web login is available for --provider apirf or --provider tokion".into());
+                }
+                let origin = preset.origin();
+                let http = reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(std::time::Duration::from_secs(12))
+                    .build()
+                    .map_err(|e| e.to_string())?;
+                let start_val: serde_json::Value = http
+                    .post(format!("{origin}/api/v1/code/device/start"))
+                    .send()
+                    .await
+                    .map_err(|e| format!("Failed starting device login: {e}"))?
+                    .error_for_status()
+                    .map_err(|e| format!("Device login error: {e}"))?
+                    .json()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let device_code = start_val
+                    .get("device_code")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .ok_or("Invalid device_code from server")?
+                    .to_string();
+                let user_code = start_val
+                    .get("user_code")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| (4..=12).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+                    .ok_or("Invalid user_code from server")?;
+                let verify_url = start_val
+                    .get("verification_url")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| s.starts_with(&format!("{origin}/code/connect?")) && !s.bytes().any(|b| b < 0x20 || b == 0x7f))
+                    .ok_or("Invalid verification_url origin from server")?;
+                let interval = start_val
+                    .get("interval_sec")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(3)
+                    .clamp(2, 15);
+                let expires_in = start_val
+                    .get("expires_in")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(600)
+                    .min(900);
+                println!("Open in browser: {verify_url}");
+                println!("Confirm code:    {user_code}");
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(expires_in);
+                let mut approved_key = None;
+                while std::time::Instant::now() < deadline {
+                    tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
+                    if std::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    let Ok(resp) = http
+                        .post(format!("{origin}/api/v1/code/device/poll"))
+                        .json(&serde_json::json!({ "device_code": device_code }))
+                        .send()
+                        .await
+                    else {
+                        continue;
+                    };
+                    if !resp.status().is_success() {
+                        if matches!(resp.status().as_u16(), 400 | 401 | 403 | 404 | 410) {
+                            return Err(format!("Device login failed (HTTP {})", resp.status()));
+                        }
+                        continue;
+                    }
+                    let Ok(v) = resp.json::<serde_json::Value>().await else {
+                        continue;
+                    };
+                    if std::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    match v.get("status").and_then(|s| s.as_str()).unwrap_or("") {
+                        "approved" => {
+                            if let Some(k) = v.get("api_key").and_then(|s| s.as_str()).filter(|s| !s.is_empty()) {
+                                approved_key = Some(k.to_string());
+                                break;
+                            }
+                        }
+                        "expired" => return Err("Device login code expired. Run `tokion-code login --web` again.".into()),
+                        _ => {}
+                    }
+                }
+                approved_key.ok_or("Device login timed out")?
+            } else {
+                let k = api_key
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+                if k.is_empty() {
+                    return Err("Provide --api-key YOUR_KEY or use --web for 1-click browser login".into());
+                }
+                k
+            };
+            if preset != ProviderPreset::Custom && !web {
                 let url = format!("{}/api/v1/account", preset.origin());
                 let resp = reqwest::Client::new()
                     .get(&url)

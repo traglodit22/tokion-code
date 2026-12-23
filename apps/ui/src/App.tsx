@@ -25,6 +25,7 @@ import { t } from "./lib/i18n";
 import { applyDaemonEventToChat, hydrateMessagesToChat } from "./lib/reducer";
 import { createTransport } from "./lib/transport";
 import type {
+  AccountBalanceInfo,
   AgentMode,
   AppConfigPublic,
   ApprovalRequest,
@@ -121,18 +122,30 @@ export function App() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([]);
+  const [balance, setBalance] = useState<AccountBalanceInfo | null>(null);
   const [draftsByKey, setDraftsByKey] = useState<Record<string, string>>({});
   const [imagesByKey, setImagesByKey] = useState<Record<string, ImageAttachment[]>>({});
 
   const activeIdRef = useRef<string | null>(null);
   const workspaceRef = useRef("");
+  const providerRef = useRef<AppConfigPublic["provider"]>(config.provider);
   const loadGenRef = useRef(0);
   const metaGenRef = useRef(0);
   const fileGenRef = useRef(0);
+  const balanceGenRef = useRef(0);
   const soundRef = useRef(false);
   activeIdRef.current = activeSessionId;
   workspaceRef.current = workspace;
+  providerRef.current = config.provider;
   soundRef.current = config.sound_notifications;
+
+  const activeSession = useMemo(
+    () => sessions.find((s) => s.id === activeSessionId) ?? null,
+    [sessions, activeSessionId]
+  );
+  const effectiveWorkspace = activeSession?.workspace || workspace;
+  const effectiveWorkspaceRef = useRef("");
+  effectiveWorkspaceRef.current = effectiveWorkspace;
 
   const lang = config.ui_language;
   const changedFiles = useMemo(() => parseStatusLines(diff.status), [diff.status]);
@@ -166,6 +179,45 @@ export function App() {
     (cb: Parameters<typeof transport.subscribeTerminal>[0]) => transport.subscribeTerminal(cb),
     [transport]
   );
+  const handleSubscribePty = useCallback(
+    (cb: Parameters<typeof transport.subscribePty>[0]) => transport.subscribePty(cb),
+    [transport]
+  );
+  const handleSpawnPty = useCallback(
+    (ws: string, cols: number, rows: number) => transport.spawnPty(ws, cols, rows),
+    [transport]
+  );
+  const handleWritePty = useCallback(
+    (ptyId: string, dataB64: string) => transport.writePty(ptyId, dataB64),
+    [transport]
+  );
+  const handleResizePty = useCallback(
+    (ptyId: string, cols: number, rows: number) => transport.resizePty(ptyId, cols, rows),
+    [transport]
+  );
+  const handleKillPty = useCallback(
+    (ptyId: string) => transport.killPty(ptyId),
+    [transport]
+  );
+  const refreshBalance = useCallback((overrideProvider?: AppConfigPublic["provider"]) => {
+    if (transport.kind !== "tauri") return;
+    const bgen = (balanceGenRef.current += 1);
+    const expectedProvider = overrideProvider ?? providerRef.current;
+    void transport
+      .getAccountBalance()
+      .then((b) => {
+        if (balanceGenRef.current !== bgen || providerRef.current !== expectedProvider) return;
+        if (b && b.provider !== expectedProvider) {
+          setBalance(null);
+          return;
+        }
+        setBalance(b);
+      })
+      .catch(() => {
+        if (balanceGenRef.current !== bgen || providerRef.current !== expectedProvider) return;
+        setBalance(null);
+      });
+  }, [transport]);
 
   // Apply theme, density, language, and font size to document root for global CSS tokens.
   useEffect(() => {
@@ -194,7 +246,7 @@ export function App() {
         transport.getDiff(ws).catch(() => ({ status: "", diff: "" })),
         transport.listSlashCommands(ws).catch(() => []),
       ]);
-      if (metaGenRef.current !== mgen || workspaceRef.current !== ws) return;
+      if (metaGenRef.current !== mgen || effectiveWorkspaceRef.current !== ws) return;
       setContext(ctx);
       setDiff(d);
       setSlashCommands(cmds);
@@ -260,6 +312,10 @@ export function App() {
           out: first.output_tokens,
           cached: first.cached_tokens,
         });
+        if (first.workspace && first.workspace !== ws) {
+          effectiveWorkspaceRef.current = first.workspace;
+          void refreshWorkspaceMeta(first.workspace);
+        }
         const [msgs, cps, tds] = await Promise.all([
           transport.getMessages(first.id).catch(() => []),
           transport.getCheckpoints(first.id).catch(() => []),
@@ -283,10 +339,16 @@ export function App() {
       setModel(cfg.default_model || "claude-sonnet-5.5");
       if (cfg.last_workspace) {
         setWorkspace(cfg.last_workspace);
+        workspaceRef.current = cfg.last_workspace;
+        effectiveWorkspaceRef.current = cfg.last_workspace;
         await loadWorkspaceSessions(cfg.last_workspace);
       }
       const list = await transport.listModels().catch(() => []);
       if (mounted) setModels(list);
+      if (mounted && transport.kind === "tauri") {
+        providerRef.current = cfg.provider;
+        refreshBalance(cfg.provider);
+      }
       if (mounted && cfg.auto_check_updates && transport.kind === "tauri") {
         transport
           .checkReleaseUpdate()
@@ -310,8 +372,11 @@ export function App() {
         if (ev.type === "session_created") {
           const normCur = workspaceRef.current.replace(/[\\/]+$/, "");
           const normEv = ev.session.workspace.replace(/[\\/]+$/, "");
-          // Strictly isolate to native agent sessions belonging to the active workspace.
-          if (ev.session.agent !== "native" || !normCur || normEv !== normCur) {
+          const inWorktree =
+            normEv.startsWith(`${normCur}/.tokion-worktrees/`) ||
+            normEv.startsWith(`${normCur}\\.tokion-worktrees\\`);
+          // Strictly isolate to native agent sessions belonging to the active workspace (or its worktrees).
+          if (ev.session.agent !== "native" || !normCur || (normEv !== normCur && !inWorktree)) {
             return;
           }
           setSessions((prev) => [ev.session, ...prev.filter((s) => s.id !== ev.session.id)]);
@@ -321,6 +386,9 @@ export function App() {
           setSessions((prev) =>
             prev.map((s) => (s.id === ev.session_id ? { ...s, status: ev.status } : s))
           );
+          if (ev.status === "completed") {
+            refreshBalance();
+          }
           if (ev.session_id === activeIdRef.current) {
             setStatus(ev.status);
             if (soundRef.current && (ev.status === "completed" || ev.status === "failed")) {
@@ -387,7 +455,7 @@ export function App() {
       cancelled = true;
       if (unsub) unsub();
     };
-  }, [transport]);
+  }, [transport, refreshBalance]);
 
   const openSettings = useCallback((initial: SettingsTab = "general") => {
     setSettingsTab(initial);
@@ -398,15 +466,18 @@ export function App() {
     async (picked: string) => {
       if (!picked) return;
       setWorkspace(picked);
+      workspaceRef.current = picked;
+      effectiveWorkspaceRef.current = picked;
+      const loadTask = loadWorkspaceSessions(picked);
       if (transport.kind === "tauri") {
         const updated = await transport
           .saveConfig({ provider: config.provider, last_workspace: picked })
-          .catch(() => config);
-        setConfig(updated);
+          .catch(() => null);
+        if (updated) setConfig(updated);
       }
-      await loadWorkspaceSessions(picked);
+      await loadTask;
     },
-    [transport, config, loadWorkspaceSessions]
+    [transport, config.provider, loadWorkspaceSessions]
   );
 
   const handlePickWorkspace = useCallback(async () => {
@@ -475,6 +546,10 @@ export function App() {
     setCheckpoints(cps);
     setTodos(tds);
     setView("chat");
+    effectiveWorkspaceRef.current = s.workspace || workspaceRef.current;
+    if (s.workspace) {
+      void refreshWorkspaceMeta(s.workspace);
+    }
   };
 
   const handleRenameSession = async (id: string, title: string) => {
@@ -509,12 +584,12 @@ export function App() {
   };
 
   const handleOpenFile = async (relPath: string, line?: number) => {
-    if (!workspace) return;
-    const requestedWs = workspace;
+    const requestedWs = effectiveWorkspace;
+    if (!requestedWs) return;
     const fgen = (fileGenRef.current += 1);
     try {
       const content = await transport.readWorkspaceFile(requestedWs, relPath);
-      if (fileGenRef.current !== fgen || workspaceRef.current !== requestedWs) return;
+      if (fileGenRef.current !== fgen || effectiveWorkspaceRef.current !== requestedWs) return;
       setOpenFile(content);
       setHighlightLine(line ?? null);
       setView("file");
@@ -606,24 +681,51 @@ export function App() {
   const handleUndo = async (cpId: string) => {
     if (!activeSessionId) return;
     await transport.undoCheckpoint(activeSessionId, cpId);
-    void refreshWorkspaceMeta(workspace);
+    if (effectiveWorkspace) void refreshWorkspaceMeta(effectiveWorkspace);
   };
 
   const handleRefreshDiff = async () => {
-    if (!workspace) return;
-    const requestedWs = workspace;
+    const requestedWs = effectiveWorkspace;
+    if (!requestedWs) return;
     const mgen = (metaGenRef.current += 1);
     const d = await transport.getDiff(requestedWs).catch(() => ({ status: "", diff: "" }));
-    if (metaGenRef.current !== mgen || workspaceRef.current !== requestedWs) return;
+    if (metaGenRef.current !== mgen || effectiveWorkspaceRef.current !== requestedWs) return;
     setDiff(d);
   };
 
   const handleSaveConfig = async (input: SaveConfigInput) => {
+    const authChanged =
+      input.provider !== config.provider || Boolean(input.clear_api_key) || Boolean(input.api_key);
     const updated = await transport.saveConfig(input);
+    providerRef.current = updated.provider;
     setConfig(updated);
     if (updated.default_model) setModel(updated.default_model);
+    if (authChanged) {
+      balanceGenRef.current += 1;
+      setBalance(null);
+    }
     const list = await transport.listModels().catch(() => []);
-    if (list.length > 0) setModels(list);
+    if (providerRef.current === updated.provider && list.length > 0) setModels(list);
+    refreshBalance(updated.provider);
+  };
+
+  const handleCreateWorktree = async (slug: string) => {
+    const targetWs = workspace;
+    if (!targetWs) return;
+    const gen = loadGenRef.current;
+    const created = await transport.createWorktreeSession(targetWs, slug, null, mode, model);
+    if (workspaceRef.current !== targetWs || loadGenRef.current !== gen) return;
+    setSessions((prev) => [created, ...prev.filter((s) => s.id !== created.id)]);
+    await handleSelectSession(created);
+  };
+
+  const handleRemoveWorktree = async (slug: string, force: boolean) => {
+    const targetWs = workspace;
+    if (!targetWs) return;
+    await transport.removeWorktree(targetWs, slug, force);
+    if (workspaceRef.current === targetWs) {
+      await loadWorkspaceSessions(targetWs);
+    }
   };
 
   const handleApproval = async (approved: boolean, remember: boolean) => {
@@ -795,6 +897,8 @@ export function App() {
           onSelectWorkspace={(ws) => void handleSelectWorkspace(ws)}
           onPickWorkspace={() => void handlePickWorkspace()}
           onNewSession={() => void handleNewSession()}
+          onCreateWorktree={transport.kind === "tauri" ? handleCreateWorktree : undefined}
+          onRemoveWorktree={transport.kind === "tauri" ? handleRemoveWorktree : undefined}
           onSelectSession={(s) => void handleSelectSession(s)}
           onRenameSession={(id, title) => void handleRenameSession(id, title)}
           onDeleteSession={(id) => void handleDeleteSession(id)}
@@ -820,6 +924,9 @@ export function App() {
           outputTokens={tokens.out}
           inspectorOpen={inspectorOpen}
           updateVersion={updateInfo?.has_update ? updateInfo.latest_version : null}
+          balance={balance}
+          onRefreshBalance={refreshBalance}
+          onOpenTopUp={(url) => void transport.openExternalUrl(url)}
           onToggleSidebar={() => setSidebarOpen((x) => !x)}
           onToggleInspector={() => setInspectorOpen((x) => !x)}
           onChangeMode={(m) => void handleChangeMode(m)}
@@ -886,10 +993,17 @@ export function App() {
             <TerminalPane
               hidden={view !== "terminal"}
               lang={lang}
-              workspace={workspace}
+              theme={config.ui_theme}
+              workspace={effectiveWorkspace}
+              supportsPty={transport.kind === "tauri"}
               onRunCommand={(ws, cmd, rid) => transport.runTerminalCommand(ws, cmd, rid)}
               onCancelCommand={(rid) => transport.cancelTerminalCommand(rid)}
               onSubscribe={handleSubscribeTerminal}
+              onSpawnPty={handleSpawnPty}
+              onWritePty={handleWritePty}
+              onResizePty={handleResizePty}
+              onKillPty={handleKillPty}
+              onSubscribePty={handleSubscribePty}
             />
           </main>
 
@@ -956,6 +1070,18 @@ export function App() {
             return res;
           }}
           onInstallSignedUpdate={(cb) => transport.installSignedUpdate(cb)}
+          onStartDeviceAuth={(p) => transport.startDeviceAuth(p)}
+          onPollDeviceAuth={(flowId) => transport.pollDeviceAuth(flowId)}
+          onDeviceAuthComplete={(cfg, bal) => {
+            balanceGenRef.current += 1;
+            providerRef.current = cfg.provider;
+            setConfig(cfg);
+            setBalance(bal && bal.provider === cfg.provider ? bal : null);
+            void transport.listModels().then((list) => {
+              if (providerRef.current === cfg.provider && list.length > 0) setModels(list);
+            }).catch(() => {});
+          }}
+          onOpenExternalUrl={(url) => transport.openExternalUrl(url)}
           onClose={() => setSettingsOpen(false)}
         />
       )}

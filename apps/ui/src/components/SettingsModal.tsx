@@ -18,12 +18,21 @@ import {
   X,
 } from "lucide-react";
 import { t } from "../lib/i18n";
+import {
+  buildPresetMcpInput,
+  maskSecretArgs,
+  MCP_CATALOG,
+  type McpCatalogPreset,
+} from "../lib/mcpCatalog";
 import type {
+  AccountBalanceInfo,
   AppConfigPublic,
   ApprovalPolicy,
   ConnectionTestResult,
   CustomizationItem,
   CustomizationsBundle,
+  DeviceAuthPollResult,
+  DeviceAuthStartResult,
   MemoryBundle,
   ModelInfo,
   ProviderPreset,
@@ -59,6 +68,10 @@ interface SettingsModalProps {
   onDeleteCustomization: (kind: string, scope: string, name: string) => Promise<CustomizationsBundle>;
   onCheckUpdates: () => Promise<UpdateCheckResult>;
   onInstallSignedUpdate: (onProgress: (pct: number | null) => void) => Promise<boolean>;
+  onStartDeviceAuth?: (provider: ProviderPreset) => Promise<DeviceAuthStartResult>;
+  onPollDeviceAuth?: (flowId: string) => Promise<DeviceAuthPollResult>;
+  onDeviceAuthComplete?: (cfg: AppConfigPublic, balance: AccountBalanceInfo | null) => void;
+  onOpenExternalUrl?: (url: string) => Promise<void>;
   onClose: () => void;
 }
 
@@ -138,6 +151,10 @@ export function SettingsModal({
   onDeleteCustomization,
   onCheckUpdates,
   onInstallSignedUpdate,
+  onStartDeviceAuth,
+  onPollDeviceAuth,
+  onDeviceAuthComplete,
+  onOpenExternalUrl,
   onClose,
 }: SettingsModalProps) {
   const [tab, setTab] = useState<SettingsTab>(initialTab);
@@ -178,8 +195,119 @@ export function SettingsModal({
   const [memSavedScope, setMemSavedScope] = useState<string | null>(null);
   const [memErr, setMemErr] = useState("");
 
-  // MCP CRUD state
+  // 1-Click Device Auth state
+  const [devAuth, setDevAuth] = useState<DeviceAuthStartResult | null>(null);
+  const [devStatus, setDevStatus] = useState<"" | "polling" | "approved" | "expired" | "error">("");
+  const [devErr, setDevErr] = useState("");
+  const devPollTimerRef = useRef<number | null>(null);
+  const devAttemptRef = useRef(0);
+
+  const stopDevicePoll = () => {
+    devAttemptRef.current += 1;
+    if (devPollTimerRef.current !== null) {
+      window.clearTimeout(devPollTimerRef.current);
+      devPollTimerRef.current = null;
+    }
+  };
+
+  useEffect(() => () => stopDevicePoll(), []);
+
+  const handleStartDeviceAuth = async () => {
+    if (!onStartDeviceAuth || !onPollDeviceAuth) return;
+    stopDevicePoll();
+    const attempt = devAttemptRef.current;
+    setDevErr("");
+    setDevAuth(null);
+    setDevStatus("polling");
+    try {
+      const targetProvider = provider === "tokion" ? "tokion" : "apirf";
+      const res = await onStartDeviceAuth(targetProvider);
+      if (devAttemptRef.current !== attempt) return;
+      setDevAuth(res);
+      if (onOpenExternalUrl) {
+        void onOpenExternalUrl(res.verification_url).catch(() => {});
+      }
+      const baseIntervalMs = Math.max(2000, (res.interval_sec || 3) * 1000);
+      const deadline = Date.now() + (res.expires_in || 600) * 1000;
+
+      const scheduleNext = (delayMs: number) => {
+        if (devAttemptRef.current !== attempt) return;
+        devPollTimerRef.current = window.setTimeout(() => {
+          void tick();
+        }, delayMs);
+      };
+
+      const tick = async () => {
+        if (devAttemptRef.current !== attempt) return;
+        if (Date.now() > deadline) {
+          stopDevicePoll();
+          setDevStatus("expired");
+          return;
+        }
+        try {
+          const poll = await onPollDeviceAuth(res.flow_id);
+          if (devAttemptRef.current !== attempt) return;
+          if (poll.status === "approved" && poll.config) {
+            stopDevicePoll();
+            setDevStatus("approved");
+            setApiKey("");
+            setClearKey(false);
+            onDeviceAuthComplete?.(poll.config, poll.balance);
+            return;
+          }
+          if (
+            poll.status === "expired" ||
+            poll.status === "denied" ||
+            poll.status === "consumed"
+          ) {
+            stopDevicePoll();
+            setDevStatus("expired");
+            return;
+          }
+          scheduleNext(poll.status === "slow_down" ? baseIntervalMs * 2 : baseIntervalMs);
+        } catch {
+          if (devAttemptRef.current !== attempt) return;
+          scheduleNext(baseIntervalMs);
+        }
+      };
+
+      scheduleNext(baseIntervalMs);
+    } catch (e) {
+      if (devAttemptRef.current !== attempt) return;
+      stopDevicePoll();
+      setDevStatus("error");
+      setDevErr(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  // MCP CRUD + 1-click catalog state
   const [mcpName, setMcpName] = useState("");
+  const [mcpCatalogSecretTarget, setMcpCatalogSecretTarget] = useState<string | null>(null);
+  const [mcpCatalogSecretVal, setMcpCatalogSecretVal] = useState("");
+
+  const handleInstallPreset = async (preset: McpCatalogPreset) => {
+    if (config.mcp_servers.some((s) => s.name === preset.id)) {
+      return;
+    }
+    if (preset.envKey && mcpCatalogSecretTarget !== preset.id) {
+      setMcpCatalogSecretTarget(preset.id);
+      setMcpCatalogSecretVal("");
+      setMcpErr("");
+      return;
+    }
+    if (preset.envKey && !mcpCatalogSecretVal.trim()) {
+      setMcpErr(t(lang, "mcp_secret_required"));
+      return;
+    }
+    setMcpErr("");
+    try {
+      await onUpsertMcp(buildPresetMcpInput(preset, workspace, mcpCatalogSecretVal));
+      setMcpCatalogSecretTarget(null);
+      setMcpCatalogSecretVal("");
+    } catch (e) {
+      setMcpErr(e instanceof Error ? e.message : String(e));
+    }
+  };
   const [mcpTransport, setMcpTransport] = useState<"stdio" | "http">("stdio");
   const [mcpCmd, setMcpCmd] = useState("");
   const [mcpArgs, setMcpArgs] = useState("");
@@ -626,6 +754,10 @@ export function SettingsModal({
                     onChange={(v) => {
                       const next = v as ProviderPreset;
                       if (next !== provider) {
+                        stopDevicePoll();
+                        setDevAuth(null);
+                        setDevStatus("");
+                        setDevErr("");
                         setApiKey("");
                         setClearKey(false);
                       }
@@ -645,7 +777,55 @@ export function SettingsModal({
                 {isLocalProvider ? (
                   <div className="banner-ok">{t(lang, "local_no_key")}</div>
                 ) : (
-                  <div className="field">
+                  <>
+                    {(provider === "apirf" || provider === "tokion") && onStartDeviceAuth && (
+                      <div className="device-auth-box">
+                        <div className="device-auth-head">
+                          <button
+                            type="button"
+                            className="btn"
+                            disabled={transportKind !== "tauri" || devStatus === "polling"}
+                            onClick={() => void handleStartDeviceAuth()}
+                          >
+                            <ExternalLink size={13} />
+                            {t(lang, "device_login_btn")}
+                          </button>
+                          {devStatus === "polling" && (
+                            <button
+                              type="button"
+                              className="btn-ghost"
+                              onClick={() => {
+                                stopDevicePoll();
+                                setDevStatus("");
+                              }}
+                            >
+                              {t(lang, "cancel")}
+                            </button>
+                          )}
+                        </div>
+                        {devStatus === "polling" && devAuth && (
+                          <div className="device-auth-wait">
+                            <span>{t(lang, "device_login_waiting")}:</span>
+                            <code className="device-code-pill">{devAuth.user_code}</code>
+                            <button
+                              type="button"
+                              className="link-btn"
+                              onClick={() => void onOpenExternalUrl?.(devAuth.verification_url)}
+                            >
+                              {devAuth.verification_url}
+                            </button>
+                          </div>
+                        )}
+                        {devStatus === "approved" && (
+                          <div className="txt-ok" style={{ fontSize: 12 }}>{t(lang, "device_login_ok")}</div>
+                        )}
+                        {devStatus === "expired" && (
+                          <div className="txt-warn" style={{ fontSize: 12 }}>{t(lang, "device_login_expired")}</div>
+                        )}
+                        {devErr && <div className="txt-err" style={{ fontSize: 12 }}>{devErr}</div>}
+                      </div>
+                    )}
+                    <div className="field">
                   <label>
                     {t(lang, "api_key")}{" "}
                     <span className={config.has_api_key && !clearKey ? "txt-ok" : "txt-warn"}>
@@ -687,6 +867,7 @@ export function SettingsModal({
                     )}
                   </div>
                 </div>
+                  </>
                 )}
 
                 {provider === "custom" && (
@@ -816,6 +997,63 @@ export function SettingsModal({
             {tab === "mcp" && (
               <div className="settings-stack">
                 {mcpErr && <div className="banner-err">{mcpErr}</div>}
+
+                <div className="shortcuts-box">
+                  <div className="side-label">{t(lang, "mcp_catalog")}</div>
+                  <div className="mcp-catalog-grid">
+                    {MCP_CATALOG.map((preset) => {
+                      const installed = config.mcp_servers.some((s) => s.name === preset.id);
+                      const needsInput = mcpCatalogSecretTarget === preset.id && Boolean(preset.envKey);
+                      return (
+                        <div key={preset.id} className="mcp-cat-card">
+                          <div className="mcp-cat-head">
+                            <strong>{preset.title}</strong>
+                            {installed && (
+                              <span className="dd-badge txt-ok">{t(lang, "mcp_installed")}</span>
+                            )}
+                          </div>
+                          <div className="dd-opt-desc">
+                            {lang === "ru" ? preset.descRu : preset.descEn}
+                          </div>
+                          {needsInput && (
+                            <input
+                              type="password"
+                              value={mcpCatalogSecretVal}
+                              onChange={(e) => setMcpCatalogSecretVal(e.target.value)}
+                              placeholder={preset.envPlaceholder || preset.envKey}
+                              autoComplete="off"
+                            />
+                          )}
+                          <div className="mcp-cat-foot">
+                            <button
+                              type="button"
+                              className={installed ? "btn-ghost" : "btn"}
+                              disabled={transportKind !== "tauri" || installed}
+                              onClick={() => void handleInstallPreset(preset)}
+                            >
+                              <Plus size={12} />
+                              {installed
+                                ? t(lang, "mcp_installed")
+                                : needsInput
+                                ? t(lang, "save")
+                                : t(lang, "mcp_install")}
+                            </button>
+                            {needsInput && (
+                              <button
+                                type="button"
+                                className="btn-ghost"
+                                onClick={() => setMcpCatalogSecretTarget(null)}
+                              >
+                                {t(lang, "cancel")}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
                 {config.mcp_servers.length === 0 ? (
                   <p className="field-hint">{t(lang, "mcp_empty")}</p>
                 ) : (
@@ -835,7 +1073,7 @@ export function SettingsModal({
                           </div>
                           <div className="dd-opt-desc">
                             {s.transport === "stdio"
-                              ? `${s.command ?? ""} ${(s.args ?? []).join(" ")}`.trim()
+                              ? `${s.command ?? ""} ${maskSecretArgs(s.args)}`.trim()
                               : s.url_host ?? ""}
                           </div>
                         </div>

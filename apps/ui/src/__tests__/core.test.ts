@@ -4,6 +4,7 @@ import { parseStatusLines } from "../components/DiffPane";
 import { filterDropdownOptions } from "../components/ui/Dropdown";
 import { normalizeLang, t } from "../lib/i18n";
 import { parseMarkdown } from "../lib/markdown";
+import { buildPresetMcpInput, maskSecretArgs, MCP_CATALOG } from "../lib/mcpCatalog";
 import { applyDaemonEventToChat, hydrateMessagesToChat } from "../lib/reducer";
 import type { ChatEntry, SessionMessage } from "../types";
 
@@ -179,5 +180,17 @@ describe("i18n and UI helpers", () => {
     expect(parseFileLineRef("not-a-file-ref")).toBeNull();
     expect(t("en", "tab_memory")).toBe("Memory");
     expect(t("ru", "tab_memory")).toBe("Память");
+  });
+
+  it("masks secret URLs in MCP args and requires secrets for protected presets", () => {
+    expect(maskSecretArgs(["-y", "pkg", "postgresql://user:supersecret@db:5432/app"])).toBe(
+      "-y pkg postgresql://user:••••@db:5432/app"
+    );
+    const gh = MCP_CATALOG.find((p) => p.id === "github")!;
+    const pg = MCP_CATALOG.find((p) => p.id === "postgres")!;
+    expect(() => buildPresetMcpInput(gh, "/repo", "")).toThrow(/secret/i);
+    expect(() => buildPresetMcpInput(pg, "/repo", "   ")).toThrow(/secret/i);
+    const ok = buildPresetMcpInput(gh, "/repo", "ghp_test123");
+    expect(ok.env).toEqual({ GITHUB_PERSONAL_ACCESS_TOKEN: "ghp_test123" });
   });
 });
