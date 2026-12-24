@@ -3,12 +3,27 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish/backfill (e.g. v0.6.1)"
+        required: true
+        type: string
+      targets:
+        description: "Which targets to build and publish"
+        required: true
+        default: macos-only
+        type: choice
+        options:
+          - macos-only
+          - all
 
 permissions:
   contents: read
 
 jobs:
   build-linux-windows:
+    if: ${{ github.event_name == 'push' || inputs.targets == 'all' }}
     strategy:
       fail-fast: false
       matrix:
@@ -25,6 +40,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -67,6 +84,7 @@ jobs:
           if-no-files-found: error
 
   publish-linux-windows:
+    if: ${{ github.event_name == 'push' || inputs.targets == 'all' }}
     needs: build-linux-windows
     permissions:
       contents: write
@@ -81,9 +99,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
+          fi
           for attempt in 1 2 3 4 5; do
             if gh release view "$TAG" >/dev/null 2>&1; then
               break
@@ -108,8 +130,11 @@ jobs:
             os: macos-latest
             bin: tokion-code
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -134,12 +159,14 @@ jobs:
           if-no-files-found: error
 
   publish-macos:
+    if: ${{ always() && (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')) }}
     needs: build-macos
     permissions:
       contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
+        continue-on-error: true
         with:
           pattern: dist-macos-*
           path: dist
@@ -148,9 +175,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
+          if [ ! -d dist ] || [ -z "$(ls -A dist 2>/dev/null || true)" ]; then
+            echo "No macOS CLI artifacts produced; skipping macOS publish cleanly."
+            exit 0
+          fi
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
+          fi
           for attempt in 1 2 3 4 5; do
             if gh release view "$TAG" >/dev/null 2>&1; then
               break

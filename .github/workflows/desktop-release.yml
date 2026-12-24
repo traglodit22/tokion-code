@@ -4,12 +4,26 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish/backfill (e.g. v0.6.1)"
+        required: true
+        type: string
+      targets:
+        description: "Which targets to build and publish"
+        required: true
+        default: macos-only
+        type: choice
+        options:
+          - macos-only
+          - all
 
 permissions:
   contents: read
 
 jobs:
   build-linux-windows:
+    if: ${{ github.event_name == 'push' || inputs.targets == 'all' }}
     strategy:
       fail-fast: false
       matrix:
@@ -26,6 +40,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: pnpm/action-setup@v4
         with:
           version: 10
@@ -65,7 +81,7 @@ jobs:
       - name: Collect desktop installers, signatures & checksums
         shell: bash
         env:
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ inputs.tag || github.ref_name }}
           REPO: ${{ github.repository }}
           UPDATER_KEY: ${{ matrix.updater_key }}
         run: |
@@ -135,10 +151,10 @@ jobs:
           if-no-files-found: error
 
   publish-linux-windows:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '' && inputs.targets == 'all') }}
     needs: build-linux-windows
     concurrency:
-      group: release-manifest-${{ github.ref }}
+      group: release-manifest-${{ inputs.tag || github.ref_name }}
       cancel-in-progress: false
     permissions:
       contents: write
@@ -153,10 +169,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ inputs.tag || github.ref_name }}
           HAS_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
         run: |
           set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
+          fi
           for attempt in 1 2 3 4 5; do
             if gh release view "$TAG" >/dev/null 2>&1; then
               break
@@ -224,6 +244,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: pnpm/action-setup@v4
         with:
           version: 10
@@ -255,7 +277,7 @@ jobs:
       - name: Package DMG, updater tarball & checksums
         shell: bash
         env:
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ inputs.tag || github.ref_name }}
           REPO: ${{ github.repository }}
           UPDATER_KEY: ${{ matrix.updater_key }}
         run: |
@@ -306,10 +328,10 @@ jobs:
           if-no-files-found: error
 
   publish-macos:
-    if: ${{ always() && startsWith(github.ref, 'refs/tags/v') }}
+    if: ${{ always() && (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')) }}
     needs: build-macos
     concurrency:
-      group: release-manifest-${{ github.ref }}
+      group: release-manifest-${{ inputs.tag || github.ref_name }}
       cancel-in-progress: false
     permissions:
       contents: write
@@ -325,13 +347,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ inputs.tag || github.ref_name }}
           HAS_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
         run: |
           set -euo pipefail
           if [ ! -d desktop-dist ] || [ -z "$(ls -A desktop-dist 2>/dev/null || true)" ]; then
             echo "No macOS artifacts produced; skipping macOS publish cleanly."
             exit 0
+          fi
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
           fi
           for attempt in 1 2 3 4 5; do
             if gh release view "$TAG" >/dev/null 2>&1; then
